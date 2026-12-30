@@ -38,7 +38,7 @@ def _snapshot[T](source: Mapping[str, T], allowed: dict) -> dict[str, T]:
     return values
 
 
-def _pixels(request: AnalyzeRequest) -> memoryview | None:
+def _pixels(request: AnalyzeRequest | ReembedRequest) -> memoryview | None:
     """Borrow a flat, read-only view or refuse before the adapter runs."""
     if type(request.rgb) is not bytes and type(request.rgb) is not memoryview:
         return None
@@ -316,12 +316,13 @@ class _Session:
         operation = "reembed" if expected is ReembedRequest else "analyze"
         stage: FailureStage = "binding"
         try:
-            if type(request) is expected:
+            # Echo safe bindings even on a wrong operation, without probing foreign objects.
+            if type(request) is AnalyzeRequest or type(request) is ReembedRequest:
                 for name in bindings:
                     value = getattr(request, name)
                     if type(value) is str:
                         bindings[name] = value
-            if not all(map(_identifier, bindings.values())) or (
+            if type(request) is not expected or not all(map(_identifier, bindings.values())) or (
                 self._description.profile is not None and request.profile != self._description.profile
             ):
                 return AnalysisFailure(

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, final
 
 
 # Absolute error on the decoded L2 norm allows FP32 normalization roundoff.
@@ -84,7 +84,7 @@ class Description:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class AnalyzeRequest:
+class _PixelRequest:
     """Borrow upright packed RGB8 until return. Keep the buffer stable throughout."""
 
     token: str = field(repr=False)
@@ -93,6 +93,12 @@ class AnalyzeRequest:
     width: int = field(repr=False)
     height: int = field(repr=False)
     rgb: bytes | memoryview = field(repr=False)
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AnalyzeRequest(_PixelRequest):
+    """Request fresh detection on upright packed RGB8 kept stable until return."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -112,9 +118,13 @@ class Geometry:
     landmarks: tuple[tuple[float, float], ...] | None = field(repr=False)
 
 
+@final
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ReembedRequest(AnalyzeRequest):
-    """Borrow the same verified pixels and stable ID mapping for one call."""
+class ReembedRequest(_PixelRequest):
+    """Reuse stored geometry without detection. Keep pixels and IDs stable until return.
+
+    For fresh detection, submit a separate AnalyzeRequest to analyze().
+    """
 
     geometry: Mapping[str, Geometry] = field(repr=False)
     spaces: tuple[str, ...] = field(repr=False)

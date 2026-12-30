@@ -577,6 +577,49 @@ def reembed_request():
     )
 
 
+def test_operation_request_types_are_distinct():
+    """Neither operation accepts the other operation's request type."""
+    assert not issubclass(analysis.ReembedRequest, AnalyzeRequest)
+    assert not issubclass(AnalyzeRequest, analysis.ReembedRequest)
+
+
+def test_fresh_analysis_requires_an_explicit_analyze_request():
+    """Incompatible geometry cannot trigger detection through a mismatched call."""
+    detector = Detector([FACE])
+    encoder = Encoder([1, 0], [1, 0])
+    active = session(detector, encoder)
+    stored = reembed_request()
+    incompatible = replace(stored, geometry={"first": replace(stored.geometry["first"], landmarks=None)})
+    assert active.reembed(incompatible).missing == {"first": {"xy": "incompatible-geometry"}}
+
+    for operation, request in (("analyze", incompatible), ("reembed", REQUEST)):
+        failure = getattr(active, operation)(request)
+        assert (failure.operation, failure.status, failure.stage) == (operation, "invalid-input", "binding")
+        assert (failure.token, failure.profile, failure.photo) == (request.token, request.profile, request.photo)
+    assert not detector.calls and not encoder.aligned
+    assert len(active.analyze(REQUEST).observations) == 1
+    assert len(detector.calls) == 1
+
+
+def test_mismatched_requests_only_echo_known_string_bindings():
+    """Unknown objects must never get callbacks during binding checks."""
+    attempts = []
+
+    class Unknown:
+        def __getattribute__(self, name):
+            attempts.append(name)
+            raise AssertionError
+
+    active = open_session()
+    for call in (active.analyze, active.reembed):
+        failure = call(Unknown())
+        assert failure.status == "invalid-input"
+        assert (failure.token, failure.profile, failure.photo) == ("", "", "")
+    assert not attempts
+    failure = active.analyze(replace(reembed_request(), photo=REQUEST.rgb))
+    assert (failure.token, failure.profile, failure.photo) == ("again", REQUEST.profile, "")
+
+
 def test_reembed_unconfigured():
     """The operation exists even when no provider is active."""
     assert hasattr(open_session(), "reembed")
