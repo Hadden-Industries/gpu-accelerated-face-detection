@@ -278,13 +278,17 @@ class _Session:
                 self._disabled = (stage, "unavailable", "assets-unavailable")
                 return
             stage = "load"
-            compute = load(MappingProxyType(snapshot))
-            if not callable(compute):
-                raise ValueError
-            if description.reference is not None:
+            verified = MappingProxyType(snapshot)
+            if description.reference is None:
+                compute = load(verified)
+                if not callable(compute):
+                    raise ValueError
+            else:
                 # Keep the optional numerical stack outside default discovery.
-                from ._reference import Reference
+                from ._reference import Reference, _native_errors
 
+                with _native_errors():
+                    compute = load(verified)
                 if type(compute) is not Reference or compute.profile is not description:
                     raise ValueError
                 self._reference = compute

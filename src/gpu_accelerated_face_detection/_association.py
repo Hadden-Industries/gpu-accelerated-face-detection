@@ -2,7 +2,11 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from itertools import groupby
 import math
+
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import min_weight_full_bipartite_matching
 
 from .analysis import ReferenceSettings
 
@@ -15,7 +19,8 @@ class Detection:
     landmarks: tuple[tuple[float, float], ...] | None
     score: float
     source: int
-    edge_errors: tuple[float, float, float, float] = (0., 0., 0., 0.)
+    # Detector x, y, width and height as (tile offset, lower, upper).
+    intervals: tuple[tuple[int, float, float], ...] = ()
 
 
 def origins(length: int) -> Iterator[int]:
@@ -33,8 +38,13 @@ def _compatible(a: Detection, b: Detection, settings: ReferenceSettings) -> bool
         # Without keypoints, only coincident boxes identify the same region.
         # Adjacent FP32 values at the same scale touch at a rounding
         # midpoint. Require overlapping interiors, not just that boundary.
-        return all(x == y or abs(x-y) < ex+ey for x, y, ex, ey in
-                   zip(a.box, b.box, a.edge_errors, b.edge_errors))
+        if not a.intervals or not b.intervals:
+            return False
+        return all(
+            math.fsum((dx-dy, lo, -other_hi)) < 0
+            and math.fsum((dy-dx, other_lo, -hi)) < 0
+            for (dx, lo, hi), (dy, other_lo, other_hi) in zip(a.intervals, b.intervals)
+        )
     x, y, r, d = a.box
     u, v, s, t = b.box
     area = max(0., min(r, s)-max(x, u)) * max(0., min(d, t)-max(y, v))
@@ -63,53 +73,91 @@ def _merge(group: list[Detection], weighted: bool) -> Detection:
 
 
 def _distance(a: Detection, b: Detection) -> float:
-    """Measure worst displacement of a box corner or corresponding point."""
-    distance = max(math.dist(a.box[:2], b.box[:2]), math.dist(a.box[2:], b.box[2:]))
+    """Charge both corner motion and corresponding landmark motion in pixels."""
+    corners = math.dist(a.box[:2], b.box[:2]) + math.dist(a.box[2:], b.box[2:])
     if a.landmarks is None or b.landmarks is None:
-        return distance
-    return max(distance, *(math.dist(p, q) for p, q in zip(a.landmarks, b.landmarks)))
+        return corners
+    return corners + math.fsum(math.dist(p, q) for p, q in zip(a.landmarks, b.landmarks))
 
 
-def _nearest(groups, settings, check):
-    """Sweep by left edge and retain just the best partner for each group."""
-    nearest = {}
+def _prior_matches(faces, settings, check):
+    """Sweep once, indexing compatible edges by the later pass's proposal."""
+    matches = [{} for _ in faces]
     active = []
-    for i, group in enumerate(groups):
+    for index in sorted(range(len(faces)), key=lambda i: faces[i].box[0]):
         check()
-        active = [j for j in active if groups[j][0].box[2] > group[0].box[0]]
-        for j in active:
+        left, top, _, bottom = faces[index].box
+        active = [i for i in active if faces[i].box[2] > left]
+        for other in active:
             check()
-            if not all(_compatible(a, b, settings) for a in group for b in groups[j]):
+            if faces[other].box[3] <= top or bottom <= faces[other].box[1]:
                 continue
-            distance = max(_distance(a, b) for a in group for b in groups[j])
-            for index, partner in ((i, j), (j, i)):
-                if index not in nearest or (distance, partner) < nearest[index]:
-                    nearest[index] = (distance, partner)
-        active.append(i)
-    return nearest
+            if _compatible(faces[index], faces[other], settings):
+                earlier, later = sorted((index, other))
+                matches[later][earlier] = _distance(faces[index], faces[other])
+        active.append(index)
+    return matches
+
+
+def _assign_pass(indices, groups, matches, check):
+    """Maximise one-to-one matches, then minimise total mean group displacement."""
+    rows, columns, costs = [], [], []
+    # Only anchors of compatible groups need columns. Every other member
+    # must also match, so a chain through an ambiguous face cannot join them.
+    anchors = {}
+    for row, index in enumerate(indices):
+        check()
+        neighbours = matches[index]
+        for anchor in sorted(neighbours):
+            check()
+            group = groups.get(anchor)
+            if group is None or not all(member in neighbours for member in group):
+                continue
+            rows.append(row)
+            columns.append(anchors.setdefault(anchor, len(anchors)))
+            costs.append(math.fsum(neighbours[member] for member in group) / len(group))
+    if not costs:
+        return {}
+    # A common scale preserves relative costs. Real edges cost 1..2 (sparse
+    # zero means absent). A private unmatched column costs more than every
+    # row's real edge combined, so one extra match beats any distance saving.
+    count = len(indices)
+    scale = max(costs) or 1.
+    weights = [1. + cost / scale for cost in costs] + [2.*count + 1.] * count
+    rows.extend(range(count))
+    columns.extend(range(len(anchors), len(anchors)+count))
+    graph = csr_array((weights, (rows, columns)), shape=(count, len(anchors)+count))
+    check()
+    assigned_rows, assigned_columns = min_weight_full_bipartite_matching(graph)
+    check()
+    targets = list(anchors)
+    return {indices[row]: targets[column] for row, column in zip(assigned_rows, assigned_columns)
+            if column < len(targets)}
 
 
 def associate(
     proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
 ) -> Iterator[Detection]:
-    """Sweep by left edge. Only compare groups still overlapping in x.
+    """Assign each pass jointly against groups from preceding passes.
 
-    Retain proposal records, never tile images or a pairwise matrix.
-    Reject chains through one ambiguous detection by requiring agreement
-    with every member. The cancellation callback may raise at any step.
+    Canonical order resolves ties independently of detector row order. Keep
+    proposals and sparse compatibility edges, never images or a dense matrix.
     """
     if not settings.tiles:
         yield from proposals
         return
-    groups = [[face] for face in sorted(proposals, key=lambda item: item.box)]
-    # Commit only mutual nearest matches. A later proposal can therefore
-    # claim its exact counterpart before a nearby face consumes it.
-    while nearest := _nearest(groups, settings, check):
-        for i, (_, j) in nearest.items():
-            if i < j and nearest[j][1] == i:
-                groups[i].extend(groups[j])
-                groups[j].clear()
-        groups = [group for group in groups if group]
-    for group in groups:
+    faces = sorted(proposals, key=lambda face: (
+        face.source, face.box, face.landmarks or (), -face.score, face.intervals,
+    ))
+    matches = _prior_matches(faces, settings, check)
+    groups = {}
+    for _, batch in groupby(range(len(faces)), key=lambda index: faces[index].source):
+        indices = list(batch)
+        assignment = _assign_pass(indices, groups, matches, check)
+        for index in indices:
+            check()
+            groups.setdefault(assignment.get(index, index), []).append(index)
+            matches[index].clear()
+    for group in groups.values():
         check()
-        yield _merge(group, settings.weighted)
+        yield _merge([faces[index] for index in group], settings.weighted)

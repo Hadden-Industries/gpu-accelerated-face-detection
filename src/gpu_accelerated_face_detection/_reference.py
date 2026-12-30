@@ -26,30 +26,46 @@ class Encoder(Protocol):
     def feature(self, crop: np.ndarray) -> np.ndarray: ...
 
 
-def _half_ulp32(value: float) -> float:
-    """Bound FP32 rounding with 24 significant bits and subnormal step 2^-149."""
-    if not value:
-        return 2.**-150
-    _, exponent = math.frexp(value)
-    return math.ldexp(1., max(-150, exponent-25))
+def _rounding_intervals(measurements, sx, sy, dx, dy):
+    """Map the four independent YuNet rounding cells to upright pixel units."""
+    # Powers of two have unequal neighbour distances. At the finite limits
+    # the overflow midpoint is half an inward step beyond the last value.
+    with np.errstate(over="ignore", under="ignore"):
+        lower = np.nextafter(measurements, -np.inf).tolist()
+        upper = np.nextafter(measurements, np.inf).tolist()
+    intervals = []
+    for value, below, above, scale, offset in zip(
+        measurements.tolist(), lower, upper, (sx, sy, sx, sy), (dx, dy, 0, 0),
+    ):
+        if not math.isfinite(below):
+            below = value - (above-value)
+        if not math.isfinite(above):
+            above = value + (value-below)
+        # Keep translation separate so near-zero endpoints survive a tile offset.
+        intervals.append((offset, (below+value)*.5*scale, (above+value)*.5*scale))
+    return tuple(intervals)
 
 
 def _alignable(box, landmarks) -> bool:
     """Require five distinct, ordered, non-collinear points on this face.
 
-    Check at the precision consumed by alignCrop, including after fusion.
+    Both published and native coordinates must work, including after fusion.
     """
     if landmarks is None:
         return False
     left, top, right, bottom = box
-    if not all(left <= x <= right and top <= y <= bottom for x, y in landmarks):
-        return False
-    points = tuple(map(tuple, np.array(landmarks, np.float32).tolist()))
-    (x, y), (a, b), _, mouth1, mouth2 = points
-    return (
-        len(set(points)) == 5 and x <= a and mouth1[0] <= mouth2[0]
-        and any((a-x)*(v-y) != (b-y)*(u-x) for u, v in points[2:])
-    )
+
+    def valid(points):
+        """Check pixel centres against the clipped box in half-open edge units."""
+        (x, y), (a, b), _, mouth1, mouth2 = points
+        return (
+            all(u >= 0 and v >= 0 and left <= u+.5 < right and top <= v+.5 < bottom
+                for u, v in points)
+            and len(set(points)) == 5 and x <= a and mouth1[0] <= mouth2[0]
+            and any((a-x)*(v-y) != (b-y)*(u-x) for u, v in points[2:])
+        )
+
+    return valid(landmarks) and valid(tuple(map(tuple, np.array(landmarks, np.float32).tolist())))
 
 
 @contextmanager
@@ -140,11 +156,8 @@ class Reference:
             # alignCrop takes pixel centres, while box coordinates denote edges.
             landmarks = tuple((dx+(a+.5)*sx-.5, dy+(b+.5)*sy-.5)
                               for a, b in zip(points[::2], points[1::2]))
-            # Propagate the detector's local FP32 half-ULPs before restoring
-            # offsets. Right and bottom include rounding in both inputs.
-            ex, ey, ew, eh = map(_half_ulp32, (x, y, w, h))
-            errors = (ex*sx, ey*sy, (ex+ew)*sx, (ey+eh)*sy)
-            yield Detection(box, landmarks if _alignable(box, landmarks) else None, score, source, errors)
+            intervals = _rounding_intervals(row[:4], sx, sy, dx, dy) if self.settings.tiles else ()
+            yield Detection(box, landmarks if _alignable(box, landmarks) else None, score, source, intervals)
 
     def _feature(self, crop: np.ndarray) -> np.ndarray | None:
         """Detach one SFace row before another call can overwrite it."""

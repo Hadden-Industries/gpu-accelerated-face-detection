@@ -212,13 +212,70 @@ def test_closest_neighbour_wins_even_with_competing_match(weighted, reverse, off
     assert second.landmarks[0][0] == pytest.approx(expected+20)
 
 
-def test_distinct_fp32_rows_at_same_y_origin_are_not_coincident():
+@pytest.mark.parametrize("weighted,iou", [(True, .7), (False, .8)])
+@pytest.mark.parametrize("reverse_first", [False, True])
+@pytest.mark.parametrize("reverse_second", [False, True])
+def test_joint_tile_matches_preserve_both_depictions(weighted, iou, reverse_first, reverse_second):
+    """Equal total box motion favours exact points. At .8 only one full pairing exists."""
+    first = [shifted(1050), shifted(1056)]
+    second = [shifted(26), shifted(32)]
+    for row in second:
+        row[0] += 7
+    if reverse_first:
+        first.reverse()
+    if reverse_second:
+        second.reverse()
+    result = tiled(first, second, weighted=weighted, iou=iou)
+    assert [(face.box[0], face.landmarks[0]) for face in result.observations.values()] == [
+        (left + (3.5 if weighted else 0), (left+20, 40)) for left in (1050, 1056)
+    ]
+
+
+@pytest.mark.parametrize("column,value,toward", [
+    (1, 10, 11), (1, 8, 7), (1, 0, 1), (2, 100, 101), (3, 100, 101), (3, 128, 127),
+    (3, np.finfo(np.float32).max, 0),
+])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_distinct_fp32_measurements_are_not_coincident(column, value, toward, reverse):
+    """Adjacent observations meet only at a midpoint, including at a change of exponent."""
     incomplete = shifted(1050)
     incomplete[4] = float("nan")
     other = shifted(26)
-    other[1] = np.nextafter(np.float32(10), np.float32(11))
+    incomplete[column] = value
+    other[column] = np.nextafter(np.float32(value), np.float32(toward))
+    if reverse:
+        incomplete[column], other[column] = other[column], incomplete[column]
     result = tiled([incomplete], [other])
     assert len(result.observations) == 2
+    assert sum(bool(face.vectors) for face in result.observations.values()) == 1
+
+
+@pytest.mark.parametrize("last,expected", [(1056, [1054]), (1062, [1053, 1062])])
+def test_three_pass_fusion_requires_every_member(last, expected):
+    """At half scale the global face matches both tiles, which may disagree by 12px."""
+    global_row = [528, 5, 50, 50, 537.75, 19.75, 567.75, 19.75, 552.75, 29.75,
+                  542.75, 44.75, 562.75, 44.75, .875]
+    detector = Detector([global_row], [shifted(1050)], [shifted(last-1024)])
+    encoder = Encoder(*([[1, 0]] * 6))
+    result = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.08,
+                     weighted=True, long_edge=1152).analyze(panorama(2304))
+    assert detector.calls[0][0] == (1152, 640)
+    assert [face.box[0] for face in result.observations.values()] == expected
+    assert len(encoder.aligned) == len(expected)
+
+
+@pytest.mark.parametrize("column", [4, 10])
+@pytest.mark.parametrize("delta", [0, .00003])
+def test_order_before_native_rounding_keeps_other_faces(column, delta):
+    """FP32 at x=1090 masks a reversed pair. Truly vertical pairs remain usable."""
+    row = shifted(26)
+    row[column:column+4] = [66+delta, 40, 66, 55]
+    result = tiled([shifted(100)], [row])
+    assert result.status == "ok"
+    good, candidate = sorted(result.observations.values(), key=lambda face: face.box)
+    assert good.vectors and candidate.box == (1050, 10, 1150, 110)
+    assert bool(candidate.vectors) == (delta == 0)
+    assert (candidate.landmarks is None) == bool(delta)
 
 
 def test_smaller_global_scales_both_axes_and_aligns_on_original():
@@ -307,6 +364,70 @@ def test_reembed_unconfigured():
     assert hasattr(open_session(), "reembed")
     result = open_session().reembed(reembed_request())
     assert result.status == "unavailable" and result.operation == "reembed"
+
+
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
+@pytest.mark.parametrize("point,eligible", [
+    ((120, 40), False), ((119.5, 40), False), ((119, 40), True),
+    ((70, 112), False), ((70, 111.5), False), ((70, 111), True),
+    ((70, 4.5), True), ((70, 4.25), False),
+])
+def test_alignment_checks_centres_against_edges(operation, point, eligible):
+    """The centre offset applies at both edges of an upright box."""
+    row = FACE.copy()
+    row[2:4] = [110, 107]
+    row[6:8] = point
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(Detector([row]), encoder)
+    if operation == "analyze":
+        face, = active.analyze(REQUEST).observations.values()
+        assert face.box == (10, 5, 120, 112)
+        assert bool(face.vectors) == eligible
+        assert (face.landmarks is not None) == eligible
+    else:
+        request = reembed_request()
+        first = request.geometry["first"]
+        request.geometry["first"] = replace(
+            first, box=(10, 5, 120, 112), landmarks=(first.landmarks[0], point, *first.landmarks[2:]),
+        )
+        result = active.reembed(request)
+        assert "second" in result.vectors
+        assert result.missing == ({} if eligible else {"first": {"xy": "incompatible-geometry"}})
+    assert len(encoder.aligned) == int(eligible) + int(operation == "reembed")
+
+
+def test_native_rounding_cannot_move_a_point_to_the_excluded_edge():
+    """A stored point inside the original box can round onto its right edge."""
+    request = reembed_request()
+    first = request.geometry["first"]
+    request.geometry["first"] = replace(
+        first, landmarks=(first.landmarks[0], (99.499999, 40), *first.landmarks[2:]),
+    )
+    encoder = Encoder(*([[1, 0]] * 4))
+    result = session(Detector(), encoder).reembed(request)
+    assert result.missing == {"first": {"xy": "incompatible-geometry"}}
+    assert len(encoder.aligned) == 1
+
+
+@pytest.mark.parametrize("code,status,reason", [
+    (cv2.Error.StsNoMem, "resource-limit", "load-memory"),
+    (cv2.Error.StsError, "failed", "load-failed"),
+])
+def test_verified_reference_load_failure_disables_both_operations(code, status, reason):
+    """A verified loader can exhaust native memory before either operation runs."""
+    profile = session(Detector(), Encoder()).describe()
+
+    def fail(assets):
+        assert assets == ASSETS
+        error = cv2.error("private diagnostic")
+        error.code = code
+        raise error
+
+    active = _Session(profile, assets=ASSETS, load=fail)
+    assert active.describe().operations == ()
+    for result in (active.analyze(REQUEST), active.reembed(reembed_request())):
+        assert (result.stage, result.status, result.reason) == ("load", status, reason)
+        assert "private" not in repr(result)
 
 
 @pytest.mark.parametrize("operation", ["analyze", "reembed"])
