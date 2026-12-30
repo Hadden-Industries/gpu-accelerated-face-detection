@@ -5,7 +5,10 @@ from fractions import Fraction
 from itertools import combinations, product
 import json
 import math
+from pathlib import Path
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -636,6 +639,166 @@ def three_pass(first, second, weighted, check=lambda: None, *, offsets=(0,)):
     return result, encoder
 
 
+@pytest.mark.parametrize("solver", ["max_weight_matching", "milp"])
+def test_cancel_active_assignment(monkeypatch, solver):
+    """Block inside the installed solver boundary until the real caller cancels it."""
+    from concurrent.futures import CancelledError
+    import ctypes
+    from ctypes import wintypes
+
+    if solver == "milp":
+        # Two copies of the conflict that requires reassignment to 1062.
+        first = [shifted(1052), shifted(1062)] * 2
+        second = [shifted(23), shifted(38)] * 2
+        offsets = (0, 0)
+    else:
+        first = [shifted(1050+i/8) for i in range(25)]
+        second = [shifted(26+i/8) for i in range(25)]
+        offsets = ()
+
+    children = []
+    launch = subprocess.Popen
+
+    def observe(args, **kwargs):
+        # The marker identifies the process actually running the solver,
+        # which may differ from a Windows virtual environment launcher.
+        script = """
+import os, runpy, sys, threading
+from pathlib import Path
+from gpu_accelerated_face_detection import _association as association
+def blocked(*args, **kwargs):
+    marker = Path(sys.argv[2])
+    marker.with_suffix(".tmp").write_text(str(os.getpid()))
+    marker.with_suffix(".tmp").rename(marker)
+    threading.Event().wait(15)  # Fail safely if the parent stops checking.
+    raise AssertionError
+setattr(association if sys.argv[3] == 'milp' else association.nx, sys.argv[3], blocked)
+runpy.run_module(sys.argv[1], run_name="__main__")
+"""
+        child = launch([*args[:-2], "-c", script, args[-1], str(marker), solver], **kwargs)
+        children.append(child)
+        return child
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = None
+
+    def check():
+        nonlocal handle
+        if marker.exists():
+            handle = wintypes.HANDLE(kernel.OpenProcess(0x100000, False, int(marker.read_text())))
+            assert handle and kernel.WaitForSingleObject(handle, 0) == 258  # Still active.
+            raise CancelledError
+
+    with TemporaryDirectory() as directory, monkeypatch.context() as patch:
+        marker = Path(directory) / "entered"
+        patch.setattr(subprocess, "Popen", observe)
+        try:
+            result, encoder = three_pass(first, second, True, check, offsets=offsets)
+            assert handle and kernel.WaitForSingleObject(handle, 2000) == 0
+        finally:
+            if handle:
+                kernel.CloseHandle(handle)
+        assert result.status == "cancelled" and not hasattr(result, "observations")
+        assert not encoder.aligned
+        child, = children
+        assert child.returncode != 0
+        assert child.poll() is not None and child.stdin.closed and child.stdout.closed
+
+    retry, _ = three_pass(first, second, True, offsets=offsets)
+    assert retry.status == "ok", retry
+    expected = [1049.5, 1060] * 2 if offsets else [1050+i/8 for i in range(25)]
+    assert sorted(face.box[0] for face in retry.observations.values()) == sorted(expected)
+
+
+def test_worker_preserves_binary64_costs_and_tie_order():
+    """A one-ULP difference breaks a tie in only one of two disjoint squares."""
+    from gpu_accelerated_face_detection import _association, _assignment_worker
+
+    def check():
+        pass
+
+    sources = [0] * 4 + [1] * 4
+    matches = [{}, {}, {}, {}, {0: 28., 1: 28.}, {0: 28., 1: 28.},
+               {2: 28., 3: 28.}, {2: 28., 3: 28.}]
+    inline = _association._partition(sources, matches, (), check)
+    # Penalise precisely the edge selected under a true tie.
+    anchor, = [a for a in (2, 3) if 6 in inline[a]]
+    matches[6][anchor] = math.nextafter(28., 29.)
+    groups = _assignment_worker.solve(sources, matches, check)
+    assert groups[0] == inline[0] and groups[1] == inline[1]
+    assert groups[anchor] == [anchor, 7] and groups[5-anchor] == [5-anchor, 6]
+
+
+@pytest.mark.parametrize("reply,status,reason", [
+    (b"L", "resource-limit", "analysis-solver-limit"),
+    (b"M", "resource-limit", "analysis-memory"),
+    (b"F", "failed", "analysis-failed"),
+    (bytes(8 * 9), "failed", "analysis-failed"),  # Truncated.
+    (bytes(8 * 10), "failed", "analysis-failed"),  # Same-source peers.
+    (struct.pack("<10Q", 0, 1, 0, 3, 4, 5, 2, 7, 8, 9), "failed", "analysis-failed"),  # Non-root.
+    (struct.pack("<10Q", 0, 1, 0, 3, 4, 5, 0, 7, 8, 9), "failed", "analysis-failed"),  # Outside tolerance.
+])
+def test_invalid_worker_reply_is_atomic(monkeypatch, reply, status, reason):
+    """Never fall back to a preliminary partition on an invalid reply."""
+    from gpu_accelerated_face_detection import _assignment_worker
+
+    monkeypatch.setattr(_assignment_worker, "_exchange", lambda *_: reply)
+    result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
+                                 [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+    assert (result.status, result.reason) == (status, reason)
+    assert not hasattr(result, "observations") and not encoder.aligned
+
+
+def test_isolated_proposals_do_not_start_worker(monkeypatch):
+    """Two large passes need only linear star selection and isolated observations."""
+    def unexpected(*args, **kwargs):
+        pytest.fail("no substantial assignment")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    result = tiled([shifted(1050+i/16) for i in range(50)], [shifted(26)] + [shifted(300)] * 50)
+    assert result.status == "ok" and len(result.observations) == 100
+
+
+@pytest.mark.parametrize("event", ["import-failure", "interrupt", "cancel-on-return"])
+def test_assignment_worker_lifetime(monkeypatch, event):
+    """Settle startup failure or interruption and discard even a completed late reply."""
+    from concurrent.futures import CancelledError
+
+    children = []
+    launch = subprocess.Popen
+
+    def observe(args, **kwargs):
+        if event == "import-failure":
+            args = [*args[:-1], "gpu_accelerated_face_detection._absent"]
+        child = launch(args, **kwargs)
+        children.append(child)
+        return child
+
+    def check():
+        if children:
+            if event == "interrupt":
+                raise KeyboardInterrupt
+            if event == "cancel-on-return" and children[0].returncode == 0:
+                raise CancelledError
+
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    detector = Detector([], [shifted(1050)] * 25, [shifted(26)] * 25)
+    encoder = Encoder()
+    caller = session(detector, encoder, check, tiles=True, minimum_iou=.7, point_tolerance=.08)
+    if event == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            caller.analyze(panorama(2304))
+    else:
+        result = caller.analyze(panorama(2304))
+        assert result.status == ("failed" if event == "import-failure" else "cancelled")
+        assert not hasattr(result, "observations")
+    child, = children
+    assert child.poll() is not None and child.stdin.closed and child.stdout.closed
+    assert (child.returncode == 0) == (event == "cancel-on-return")
+    assert not encoder.aligned
+
+
 @pytest.mark.parametrize("n", [2, 4, 8])
 def test_incompatible_tiles_certify_global_group_count(monkeypatch, n):
     """All 2n tile proposals need separate groups despite n shared global neighbours."""
@@ -649,6 +812,8 @@ def test_incompatible_tiles_certify_global_group_count(monkeypatch, n):
         return solve(costs, **kwargs)
 
     offsets = [i/16 for i in range(n)]
+    # Keep solver instrumentation in this interpreter across workload sizes.
+    monkeypatch.setattr(_association, "_needs_worker", lambda *_: False)
     monkeypatch.setattr(_association, "milp", record)
     result, encoder = three_pass([shifted(1050+dx, .95) for dx in offsets],
                                  [shifted(38+dx) for dx in reversed(offsets)], False, offsets=offsets)
@@ -680,6 +845,7 @@ def test_one_bridge_certifies_tile_group_count(monkeypatch, n, swap):
         calls += 1
         return solve(*args, **kwargs)
 
+    monkeypatch.setattr(_association, "_needs_worker", lambda *_: False)
     monkeypatch.setattr(_association, "maximum_bipartite_matching", record_graph)
     monkeypatch.setattr(_association, "milp", record)
     left = [1050+i/n for i in range(n)]
@@ -765,9 +931,9 @@ def test_joint_reassignment_preserves_distinct_costs(index, delta):
 ])
 def test_joint_clique_against_exact_partitions(farther, near, far, centre):
     """Two later passes must share the centre, leaving a strict choice for pass one."""
-    from gpu_accelerated_face_detection._association import Detection, _joint_groups
+    from gpu_accelerated_face_detection._association import _joint_groups
 
-    faces = [Detection((0, 0, 100, 100), None, .8, source) for source in (0, 0, 0, 1, 2, 3)]
+    sources = (0, 0, 0, 1, 2, 3)
     matches = [{}, {}, {}, {0: near, 1: centre, 2: near}, {1: centre}, {1: centre, 4: 0.}]
     matches[3][farther] = far
 
@@ -781,11 +947,11 @@ def test_joint_clique_against_exact_partitions(farther, near, far, centre):
     expected = min(objective(roots) for roots in product(*choices)
                    if all(roots[a] == a for a in roots)
                    and all(roots[i] != roots[j] or i in matches[j]
-                           for i, j in combinations(range(len(faces)), 2)))
-    groups = _joint_groups(range(len(faces)), faces, matches, 4, lambda: None)
+                           for i, j in combinations(range(len(sources)), 2)))
+    groups = _joint_groups(range(len(sources)), sources, matches, 4, lambda: None)
     assert groups[1] == [1, 4, 5]
     actual = {i: a for a, group in groups.items() for i in group}
-    assert objective([actual[i] for i in range(len(faces))]) == expected
+    assert objective([actual[i] for i in range(len(sources))]) == expected
 
 
 @pytest.mark.parametrize("stage", ["count", "cost"])
@@ -793,7 +959,7 @@ def test_joint_conflict_separates_every_common_anchor(monkeypatch, stage):
     """The two incompatible peers must split even though both prefer anchor zero."""
     from gpu_accelerated_face_detection import _association
 
-    faces = [_association.Detection((0, 0, 100, 100), None, .8, source) for source in (0, 0, 1, 2)]
+    sources = (0, 0, 1, 2)
     matches = [{}, {}, {0: 0., 1: 513.}, {0: 0., 1: 256.}]
     solve = _association.milp
     objectives = []
@@ -812,7 +978,7 @@ def test_joint_conflict_separates_every_common_anchor(monkeypatch, stage):
         return solve(costs, **kwargs)
 
     monkeypatch.setattr(_association, "milp", choose_count_tie)
-    groups = _association._joint_groups(range(4), faces, matches, 3, lambda: None)
+    groups = _association._joint_groups(range(4), sources, matches, 3, lambda: None)
     assert groups == {0: [0, 2], 1: [1, 3]}
     # Eight assignments, four labels, one pair bit, two digits and a carry.
     # The cost conflict must be resolved before fixing the high digit.

@@ -198,7 +198,7 @@ def _components(matches, check):
     return parts.values()
 
 
-def _certified_by_pair(part, faces, matches, counts, incumbent, check):
+def _certified_by_pair(part, source_ids, matches, counts, incumbent, check):
     """Two passes need at least their combined size minus a maximum matching."""
     largest = max(counts.values())
     if 2*largest < incumbent:
@@ -209,12 +209,12 @@ def _certified_by_pair(part, faces, matches, counts, incumbent, check):
     edges = defaultdict(list)
     for member in part:
         check()
-        source = faces[member].source
+        source = source_ids[member]
         if counts[source] + largest < incumbent:
             continue
         for earlier in matches[member]:
             check()
-            prior = faces[earlier].source
+            prior = source_ids[earlier]
             if counts[source] + counts[prior] >= incumbent:
                 edges[prior, source].append((earlier, member))
 
@@ -283,7 +283,7 @@ def _cost_digits(weights, selected, limits, constraint, check):
     return digits
 
 
-def _joint_groups(indices, faces, matches, incumbent, check):
+def _joint_groups(indices, source_ids, matches, incumbent, check):
     """Minimise complete-link groups in one unresolved multi-pass component.
 
     A binary variable assigns a member to itself or an earlier compatible
@@ -311,7 +311,7 @@ def _joint_groups(indices, faces, matches, incumbent, check):
         pairs.append((member, member))
         for anchor in sorted(matches[member]):
             check()
-            candidates[anchor][faces[member].source].append(len(pairs))
+            candidates[anchor][source_ids[member]].append(len(pairs))
             distances[len(pairs)] = Fraction(matches[member][anchor])
             pairs.append((anchor, member))
         constraint(((j, 1) for j in range(diagonal[member], len(pairs))), 1, 1)
@@ -455,24 +455,11 @@ def _joint_groups(indices, faces, matches, incumbent, check):
     return groups
 
 
-def associate(
-    proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
-) -> Iterator[Detection]:
-    """Keep the canonical pass assignment when optimal, revising local conflicts.
-
-    Canonical order resolves ties independently of detector row order. Keep
-    proposals and sparse compatibility edges, never images or a dense matrix.
-    """
-    if not settings.tiles:
-        yield from proposals
-        return
-    faces = sorted(proposals, key=lambda face: (
-        face.source, face.box, face.landmarks or (), -face.score, face.intervals,
-    ))
-    matches = _prior_matches(faces, settings, check)
+def _partition(sources, matches, parts, check):
+    """Keep the canonical pass assignment when optimal, revising local conflicts."""
     groups = {}
     pass_count = 0
-    for _, batch in groupby(range(len(faces)), key=lambda index: faces[index].source):
+    for _, batch in groupby(range(len(sources)), key=sources.__getitem__):
         pass_count += 1
         indices = list(batch)
         assignment = _assign_pass(indices, groups, matches, check)
@@ -480,9 +467,9 @@ def associate(
             check()
             groups.setdefault(assignment.get(index, index), []).append(index)
     if pass_count > 2 and len(groups) > 2:
-        for part in _components(matches, check):
+        for part in parts:
             check()
-            counts = Counter(faces[i].source for i in part)
+            counts = Counter(sources[i] for i in part)
             # Two passes already have a maximum matching. For more passes,
             # a group fits one per source. A clique would already have
             # collapsed to one group, so two groups cannot improve either.
@@ -503,14 +490,54 @@ def associate(
                     blocked.update(matches[member])
             if len(anchors) <= independent:
                 continue
-            if _certified_by_pair(part, faces, matches, counts, len(anchors), check):
+            if _certified_by_pair(part, sources, matches, counts, len(anchors), check):
                 continue
-            revised = _joint_groups(part, faces, matches, len(anchors), check)
+            revised = _joint_groups(part, sources, matches, len(anchors), check)
             if revised is not None:
                 for anchor in anchors:
                     del groups[anchor]
                 groups.update(revised)
-    del matches  # Release the graph before yielding to the encoder.
+    return groups
+
+
+def _needs_worker(sources, parts, check):
+    """Schedule by connected work, never by the total number of proposals."""
+    for part in parts:
+        check()
+        # Provisional scheduling only. Matching grows cubically (dense
+        # 32x32 already takes tens of ms in the reference environment).
+        # Branch search can grow exponentially even on much smaller graphs.
+        # Keep small components and linear two-pass stars off the cold path.
+        if len(part) <= 8:
+            continue
+        counts = Counter(sources[i] for i in part)
+        if len(counts) > 2 or (len(part) > 48 and min(counts.values()) > 1):
+            return True
+    return False
+
+
+def _groups(faces, settings, check):
+    """Release the sparse graph and worker before yielding to the encoder."""
+    matches = _prior_matches(faces, settings, check)
+    sources = [face.source for face in faces]
+    parts = _components(matches, check)
+    if _needs_worker(sources, parts, check):
+        from ._assignment_worker import solve
+        return solve(sources, matches, check)
+    return _partition(sources, matches, parts, check)
+
+
+def associate(
+    proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
+) -> Iterator[Detection]:
+    """Resolve ties independently of detector row order and fuse in the caller."""
+    if not settings.tiles:
+        yield from proposals
+        return
+    faces = sorted(proposals, key=lambda face: (
+        face.source, face.box, face.landmarks or (), -face.score, face.intervals,
+    ))
+    groups = _groups(faces, settings, check)
     for anchor in sorted(groups):
         check()
         yield _merge([faces[index] for index in groups[anchor]], settings.weighted)
