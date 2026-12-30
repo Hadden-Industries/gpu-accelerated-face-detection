@@ -16,6 +16,9 @@ MissingReason = Literal[
     "unaligned", "low-quality", "unavailable",
 ]
 FailureStatus = Literal["cancelled", "invalid-input", "unavailable", "resource-limit", "failed"]
+FailureStage = Literal[
+    "preflight", "profile", "assets", "load", "binding", "rgb", "analysis", "result",
+]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -69,12 +72,16 @@ class AnalyzeRequest:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AnalysisFailure:
-    """Echo plain string bindings, substituting "" for a non-string binding."""
+    """Report where the operation stopped separately from its recovery category.
+
+    Echo plain string bindings, substituting "" for a non-string binding.
+    """
 
     token: str = field(repr=False)
     profile: str = field(repr=False)
     photo: str = field(repr=False)
     status: FailureStatus
+    stage: FailureStage
     reason: str
     operation: Literal["analyze"] = field(default="analyze", init=False)
 

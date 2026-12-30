@@ -3,6 +3,7 @@
 import hashlib
 import math
 import struct
+from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
@@ -12,7 +13,7 @@ from typing import get_args
 from ._profile import _finite, _identifier, _validate_profile
 from .analysis import (
     UNIT_NORM_TOLERANCE, Analysis, AnalysisFailure, AnalyzeRequest, Description,
-    FailureStatus, MissingReason, Observation, Pair, QualityTier,
+    FailureStage, FailureStatus, MissingReason, Observation, Pair, QualityTier,
 )
 
 
@@ -128,16 +129,19 @@ def _observations(
     return MappingProxyType(observations)
 
 
-def _failure(error: Exception, stage: str) -> tuple[FailureStatus, str]:
-    """Keep the recovery category and stage without retaining native exceptions."""
-    if isinstance(error, CancelledError):
+def _failure(
+    error: Exception | AsyncCancelledError, stage: FailureStage,
+) -> tuple[FailureStatus, str]:
+    """Classify a failure without retaining native exceptions."""
+    if isinstance(error, (CancelledError, AsyncCancelledError)):
         return "cancelled", f"{stage}-cancelled"
     if isinstance(error, MemoryError):
         return "resource-limit", f"{stage}-memory"
     if isinstance(error, ImportError):
         return "unavailable", "runtime-unavailable"
     if isinstance(error, FileNotFoundError):
-        return "unavailable", "assets-unavailable" if stage == "assets" else "model-unavailable"
+        # A missing file after byte verification can be a provider DLL.
+        return "unavailable", "assets-unavailable" if stage == "assets" else "dependency-unavailable"
     if isinstance(error, (ValueError, TypeError, OverflowError)):
         if stage == "assets":
             return "unavailable", "assets-unavailable"
@@ -161,7 +165,9 @@ class _Session:
         any fallback before returning a synchronous callable.
         """
         self._compute: _Compute | None = None
-        self._disabled: tuple[FailureStatus, str] = ("unavailable", "runtime-unavailable")
+        self._disabled: tuple[FailureStage, FailureStatus, str] = (
+            "preflight", "unavailable", "runtime-unavailable",
+        )
         self._dimensions: dict[str, int] = {}
         self._description = Description(
             profile=None, detector=None, preprocessing=None, weights=(), spaces=(),
@@ -176,15 +182,15 @@ class _Session:
             self._description = replace(description, providers=(), operations=())
         except (TypeError, ValueError, OverflowError):
             raise ValueError("invalid profile") from None
-        except Exception as error:
-            self._disabled = _failure(error, "profile")
+        except (Exception, AsyncCancelledError) as error:
+            self._disabled = ("profile", *_failure(error, "profile"))
             return
 
         if load is None:
             return
 
         # Hash and load the same immutable bytes, never reopen a changed path.
-        stage = "assets"
+        stage: FailureStage = "assets"
         try:
             snapshot = _snapshot(assets, dict(description.weights)) if assets is not None else {}
             if len(snapshot) != len(description.weights) or any(
@@ -192,14 +198,14 @@ class _Session:
                 or hashlib.sha256(snapshot[name]).hexdigest() != digest
                 for name, digest in description.weights
             ):
-                self._disabled = ("unavailable", "assets-unavailable")
+                self._disabled = (stage, "unavailable", "assets-unavailable")
                 return
             stage = "load"
             compute = load(MappingProxyType(snapshot))
             if not callable(compute):
                 raise ValueError
-        except Exception as error:
-            self._disabled = _failure(error, stage)
+        except (Exception, AsyncCancelledError) as error:
+            self._disabled = (stage, *_failure(error, stage))
             return
         self._compute = compute
         self._description = description
@@ -211,25 +217,29 @@ class _Session:
     def analyze(self, request: AnalyzeRequest) -> Analysis | AnalysisFailure:
         """Check request bindings and publish only complete local results."""
         bindings = dict(token="", profile="", photo="")
-        if type(request) is not AnalyzeRequest:
-            return AnalysisFailure(**bindings, status="invalid-input", reason="request-binding")
-        stage = "rgb"
+        stage: FailureStage = "binding"
         try:
-            for name in bindings:
-                value = getattr(request, name)
-                if type(value) is str:
-                    bindings[name] = value
+            if type(request) is AnalyzeRequest:
+                for name in bindings:
+                    value = getattr(request, name)
+                    if type(value) is str:
+                        bindings[name] = value
             if not all(map(_identifier, bindings.values())) or (
                 self._description.profile is not None and request.profile != self._description.profile
             ):
-                return AnalysisFailure(**bindings, status="invalid-input", reason="request-binding")
+                return AnalysisFailure(
+                    **bindings, stage=stage, status="invalid-input", reason="request-binding",
+                )
+            stage = "rgb"
             pixels = _pixels(request)
             if pixels is None:
-                return AnalysisFailure(**bindings, status="invalid-input", reason="rgb-layout")
+                return AnalysisFailure(
+                    **bindings, stage=stage, status="invalid-input", reason="rgb-layout",
+                )
             with pixels:
                 if self._compute is None:
-                    status, reason = self._disabled
-                    return AnalysisFailure(**bindings, status=status, reason=reason)
+                    stage, status, reason = self._disabled
+                    return AnalysisFailure(**bindings, stage=stage, status=status, reason=reason)
                 stage = "analysis"
                 batch = self._compute(request.width, request.height, pixels)
             stage = "result"
@@ -240,6 +250,6 @@ class _Session:
                 rows, pairs, request.width, request.height, self._dimensions,
             )
             return Analysis(**bindings, observations=observations, pairs=pairs)
-        except Exception as error:
+        except (Exception, AsyncCancelledError) as error:
             status, reason = _failure(error, stage)
-            return AnalysisFailure(**bindings, status=status, reason=reason)
+            return AnalysisFailure(**bindings, stage=stage, status=status, reason=reason)

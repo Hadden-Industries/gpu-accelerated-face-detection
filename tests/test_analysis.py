@@ -2,6 +2,7 @@
 
 import math
 import struct
+from asyncio import CancelledError as AsyncCancelledError
 from collections import UserDict, UserString
 from concurrent.futures import CancelledError
 from dataclasses import FrozenInstanceError, replace
@@ -47,6 +48,7 @@ def test_rejected_bindings_cannot_carry_pixels(field):
     for session in (open_session(), _fixture_session(PROFILE, lambda *_: ((), ()))):
         result = session.analyze(request)
         assert result.status == "invalid-input"
+        assert result.stage == "binding"
         assert {key: getattr(result, key) for key in expected} == expected
         assert repr(RGB) not in repr(request) + repr(result)
 
@@ -74,6 +76,7 @@ def test_rgb_refuses_untrusted_exporters_without_borrowing():
     for rgb in (Exporter(), bytearray(RGB), released):
         result = open_session().analyze(replace(REQUEST, rgb=rgb))
         assert result.status == "invalid-input" and result.reason == "rgb-layout"
+        assert result.stage == "rgb"
     assert not attempts
 
 
@@ -99,6 +102,7 @@ def test_discovery_and_missing_runtime():
     assert (result.token, result.profile, result.photo) == ("t", "fixture-1", "B")
     assert result.status == "unavailable"
     assert result.reason == "runtime-unavailable"
+    assert result.stage == "preflight"
     assert not hasattr(result, "observations")
 
 
@@ -126,6 +130,7 @@ def test_load_exception_disables_analysis_without_leaking_detail():
 
 @pytest.mark.parametrize("assets", [
     {}, {"detector": b"abc"}, {**ASSETS, "detector": b"abd"},
+    {**ASSETS, "encoder": b"jello"},
     {**ASSETS, "extra": b"unknown"}, {**ASSETS, "encoder": bytearray(b"hello")},
 ])
 def test_unapproved_bytes_never_reach_the_loader(assets):
@@ -136,6 +141,7 @@ def test_unapproved_bytes_never_reach_the_loader(assets):
     assert session.describe().operations == ()
     result = session.analyze(REQUEST)
     assert result.status == "unavailable" and result.reason == "assets-unavailable"
+    assert result.stage == "assets"
 
 
 def test_approved_bytes_are_loaded_once():
@@ -155,10 +161,11 @@ def test_approved_bytes_are_loaded_once():
 
 @pytest.mark.parametrize(("error", "status"), [
     (CancelledError, "cancelled"), (MemoryError, "resource-limit"),
+    (AsyncCancelledError, "cancelled"),
     (ImportError, "unavailable"),
     (FileNotFoundError, "unavailable"), (RuntimeError, "failed"),
 ])
-@pytest.mark.parametrize("stage", ["profile", "snapshot", "load", "compute"])
+@pytest.mark.parametrize("stage", ["profile", "assets", "load", "rgb", "analysis", "result"])
 def test_failure_stages_preserve_recovery_options(error, status, stage, monkeypatch):
     """Translate setup and runtime errors without publishing a partial capability."""
     attempts = []
@@ -170,31 +177,50 @@ def test_failure_stages_preserve_recovery_options(error, status, stage, monkeypa
 
     class Assets(UserDict):
         def __iter__(self):
-            interrupt("snapshot")
+            interrupt("assets")
             return super().__iter__()
+
+    class Vectors(UserDict):
+        def __iter__(self):
+            interrupt("result")
+            return super().__iter__()
+
+    def compute(*args):
+        interrupt("analysis")
+        return (("b1", replace(B1, vectors=Vectors(B1.vectors))),), ()
 
     def load(verified):
         assert verified == ASSETS
         interrupt("load")
-        return lambda *_: interrupt("compute")
+        return compute
 
-    if stage == "profile":
+    if stage in ("profile", "rgb"):
+        target = "_validate_profile" if stage == "profile" else "_pixels"
         monkeypatch.setattr(
-            "gpu_accelerated_face_detection._session._validate_profile",
-            lambda _: interrupt("profile"),
+            f"gpu_accelerated_face_detection._session.{target}",
+            lambda _: interrupt(stage),
         )
     session = _Session(PROFILE, assets=Assets(ASSETS), load=load)
     result = session.analyze(REQUEST)
     assert attempts[-1] == stage
-    assert session.describe().operations == (("analyze",) if stage == "compute" else ())
+    active = stage in ("rgb", "analysis", "result")
+    assert session.describe().operations == (("analyze",) if active else ())
     if stage == "profile":
         assert session.describe().profile is None
     assert result.status == status and not hasattr(result, "observations")
+    if stage == "load" and error is FileNotFoundError:
+        assert result.reason == "dependency-unavailable"
+    assert result.stage == stage
     assert 0 < len(result.reason) < 64 and "private" not in repr(result)
+    if status == "cancelled":
+        monkeypatch.undo()
+        retry = _fixture_session(PROFILE, lambda *_: ((), ())).analyze(REQUEST)
+        assert retry.status == "ok" and retry.token == REQUEST.token
 
 
 @pytest.mark.parametrize(("error", "status"), [
     (CancelledError, "cancelled"), (MemoryError, "resource-limit"),
+    (AsyncCancelledError, "cancelled"),
     (FileNotFoundError, "unavailable"), (RuntimeError, "failed"),
 ])
 def test_failure_releases_pixels_without_exporting_diagnostics(error, status, caplog, capsys):
@@ -212,6 +238,15 @@ def test_failure_releases_pixels_without_exporting_diagnostics(error, status, ca
     assert not caplog.records and capsys.readouterr() == ("", "")
     with pytest.raises(ValueError):
         received[0].tobytes()
+
+
+def test_process_interrupt_propagates():
+    """A process interruption is outside the adapter cancellation contract."""
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _fixture_session(PROFILE, interrupt).analyze(REQUEST)
 
 
 @pytest.mark.parametrize("changes", [
@@ -277,6 +312,7 @@ def test_malformed_batches_cannot_report_success(batch):
     """Only a well-formed adapter response can establish an empty photo."""
     result = _fixture_session(PROFILE, lambda *_: batch).analyze(REQUEST)
     assert result.status == "failed" and result.reason == "invalid-result"
+    assert result.stage == "result"
 
 
 def test_equal_horizontal_landmarks_and_explicit_missing_evidence():
