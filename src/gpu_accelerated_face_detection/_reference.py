@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Protocol
 
 import cv2
@@ -25,6 +26,14 @@ class Encoder(Protocol):
     def feature(self, crop: np.ndarray) -> np.ndarray: ...
 
 
+def _half_ulp32(value: float) -> float:
+    """Bound FP32 rounding with 24 significant bits and subnormal step 2^-149."""
+    if not value:
+        return 2.**-150
+    _, exponent = math.frexp(value)
+    return math.ldexp(1., max(-150, exponent-25))
+
+
 def _alignable(box, landmarks) -> bool:
     """Require five distinct, ordered, non-collinear points on this face.
 
@@ -43,10 +52,21 @@ def _alignable(box, landmarks) -> bool:
     )
 
 
-def _unit(values: np.ndarray) -> np.ndarray | None:
+@contextmanager
+def _native_errors():
+    """Translate OpenCV allocation status at the optional provider boundary."""
+    try:
+        yield
+    except cv2.error as error:
+        if error.code == cv2.Error.StsNoMem:
+            raise MemoryError from None
+        raise
+
+
+def _unit(values: np.ndarray, *, minimum_norm: float = 0.) -> np.ndarray | None:
     """Normalize in double precision so even finite FP32 extremes are safe."""
     norm = math.hypot(*values)
-    if not math.isfinite(norm) or norm == 0:
+    if not math.isfinite(norm) or norm <= minimum_norm:
         return None
     return values / norm
 
@@ -83,10 +103,13 @@ class Reference:
             for y in origins(height):
                 for x in origins(width):
                     source += 1
-                    yield from self._pass(image[y:y+1280, x:x+1280], source, x, y)
+                    yield from self._pass(image, source, x, y)
 
     def _pass(self, image: np.ndarray, source: int, dx: int, dy: int) -> Iterator[Detection]:
         """Invert actual rounded detector dimensions separately on each axis."""
+        frame_height, frame_width = image.shape[:2]
+        if source:
+            image = image[dy:dy+1280, dx:dx+1280]
         height, width = image.shape[:2]
         self.check()
         scale = 1. if source else min(1., self.settings.long_edge / max(width, height))
@@ -109,15 +132,19 @@ class Reference:
             x, y, w, h, *points, score = row.tolist()
             if not all(map(math.isfinite, (x, y, w, h, score))) or not 0 <= score <= 1:
                 raise ValueError
-            # A face may straddle a frame edge. Only retain its visible area.
-            box = (max(0., x * sx), max(0., y * sy),
-                   min(width, (x + w) * sx), min(height, (y + h) * sy))
-            if box[0] >= box[2] or box[1] >= box[3]:
+            # Require visible evidence in this pass, but clip only at photo edges.
+            if max(0., x) >= min(size[0], x+w) or max(0., y) >= min(size[1], y+h):
                 raise ValueError
-            landmarks = tuple((a * sx, b * sy) for a, b in zip(points[::2], points[1::2]))
-            left, top, right, bottom = box
-            mapped = tuple((a+dx, b+dy) for a, b in landmarks) if _alignable(box, landmarks) else None
-            yield Detection((left+dx, top+dy, right+dx, bottom+dy), mapped, score, source)
+            box = (max(0., dx+x*sx), max(0., dy+y*sy),
+                   min(frame_width, dx+(x+w)*sx), min(frame_height, dy+(y+h)*sy))
+            # alignCrop takes pixel centres, while box coordinates denote edges.
+            landmarks = tuple((dx+(a+.5)*sx-.5, dy+(b+.5)*sy-.5)
+                              for a, b in zip(points[::2], points[1::2]))
+            # Propagate the detector's local FP32 half-ULPs before restoring
+            # offsets. Right and bottom include rounding in both inputs.
+            ex, ey, ew, eh = map(_half_ulp32, (x, y, w, h))
+            errors = (ex*sx, ey*sy, (ex+ew)*sx, (ey+eh)*sy)
+            yield Detection(box, landmarks if _alignable(box, landmarks) else None, score, source, errors)
 
     def _feature(self, crop: np.ndarray) -> np.ndarray | None:
         """Detach one SFace row before another call can overwrite it."""
@@ -153,12 +180,15 @@ class Reference:
             eye_distance=math.hypot(a-x, b-y), roll_degrees=math.degrees(math.atan2(b-y, a-x)),
             mean_luma=float(gray.mean()), laplacian_variance=float(cv2.Laplacian(gray, cv2.CV_64F).var()),
         )
+        # feature may consume and recycle the aligned crop's storage.
+        mirror = cv2.flip(crop, 1)
         original = self._feature(crop)
         vector = None
         if original is not None:
-            flipped = self._feature(cv2.flip(crop, 1))
+            flipped = self._feature(mirror)
             if flipped is not None:
-                vector = _unit(original + flipped)
+                # Only sums of normalized views have a known rounding scale.
+                vector = _unit(original + flipped, minimum_norm=4 * math.ulp(1.))
         return Observation(
             box=face.box, landmarks=face.landmarks, score=face.score, cues=cues,
             tier="uncertain" if vector is not None else "unusable",
@@ -166,29 +196,34 @@ class Reference:
             missing={self.space.id: "invalid-vector"} if vector is None else {},
         )
 
+    @_native_errors()
     def frame(self, width: int, height: int, pixels: memoryview) -> np.ndarray:
         """Convert once for the current call. The session owns this BGR image."""
         self.check()
         rgb = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-    def reembed(self, image: np.ndarray, geometry: Geometry) -> bytes | MissingReason:
-        """Reuse only corresponding geometry, without running the detector."""
+    def compatible(self, geometry: Geometry, width: int, height: int) -> bool:
+        """Check stored alignment eligibility before allocating a native frame."""
         self.check()
-        if (
-            geometry.detector != self.profile.detector
-            or geometry.preprocessing != self.profile.preprocessing
-            or geometry.revision != self.settings.geometry
-            or (geometry.height, geometry.width) != image.shape[:2]
-            or not _alignable(geometry.box, geometry.landmarks)
-        ):
-            return "incompatible-geometry"
+        return (
+            geometry.detector == self.profile.detector
+            and geometry.preprocessing == self.profile.preprocessing
+            and geometry.revision == self.settings.geometry
+            and (geometry.width, geometry.height) == (width, height)
+            and _alignable(geometry.box, geometry.landmarks)
+        )
+
+    @_native_errors()
+    def reembed(self, image: np.ndarray, geometry: Geometry) -> bytes | MissingReason:
+        """Embed prechecked geometry without running the detector."""
         # alignCrop reads only landmarks. The score slot is unused for stored geometry.
         face = self._observe(image, Detection(geometry.box, geometry.landmarks, 0., 0))
         if face.missing:
             return face.missing[self.space.id]
         return face.vectors[self.space.id]
 
+    @_native_errors()
     def __call__(self, width: int, height: int, pixels: memoryview):
         """Consume the validated borrowed RGB buffer and return local rows."""
         image = self.frame(width, height, pixels)

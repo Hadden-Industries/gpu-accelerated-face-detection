@@ -123,10 +123,15 @@ def _reembed(
     stored: dict[str, Geometry], dimensions: dict[str, int], bindings: dict[str, str],
 ) -> Reembedding:
     """Keep the caller's key across each synchronous computation and validate before publication."""
-    image = reference.frame(request.width, request.height, pixels)
+    image = None
     space, = request.spaces
     vectors, missing = {}, {}
     for key, geometry in stored.items():
+        if not reference.compatible(geometry, request.width, request.height):
+            missing[key] = MappingProxyType({space: "incompatible-geometry"})
+            continue
+        if image is None:
+            image = reference.frame(request.width, request.height, pixels)
         value = reference.reembed(image, geometry)
         if type(value) is bytes and _unit_vector(value, dimensions[space]):
             vectors[key] = MappingProxyType({space: value})

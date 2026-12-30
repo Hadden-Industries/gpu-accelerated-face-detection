@@ -3,6 +3,7 @@
 from dataclasses import replace
 import struct
 
+import cv2
 import numpy as np
 import pytest
 
@@ -156,6 +157,70 @@ def test_comparison_fuses_boxes_and_corresponding_landmarks(weighted, left):
     assert encoder.aligned[0][1][4] == left+20
 
 
+def tiled(first, second, *, weighted=False, iou=.7):
+    """Run two overlapping native passes and an empty global pass."""
+    detector = Detector([], first, second)
+    encoder = Encoder(*([[1, 0]] * (2 * (len(first) + len(second)))))
+    return session(detector, encoder, tiles=True, minimum_iou=iou,
+                   point_tolerance=.08, weighted=weighted).analyze(panorama(2304))
+
+
+@pytest.mark.parametrize("weighted,iou", [(False, .95), (False, .7), (True, .7)])
+def test_tile_border_preserves_native_extent(weighted, iou):
+    result = tiled([shifted(1190)], [shifted(166)], weighted=weighted, iou=iou)
+    face, = result.observations.values()
+    assert face.box == (1190, 10, 1290, 110)
+    assert face.landmarks[1] == (1270, 40)
+
+
+def test_only_photo_edges_clip_geometry():
+    result = tiled([shifted(1210)], [shifted(-35), shifted(1190)])
+    faces = {face.box: face for face in result.observations.values()}
+    assert faces[1210, 10, 1310, 110].landmarks[1] == (1290, 40)
+    assert faces[989, 10, 1089, 110].landmarks[0] == (1009, 40)
+    assert faces[2214, 10, 2304, 110].landmarks[1] == (2294, 40)
+
+
+@pytest.mark.parametrize("first,second", [([shifted(1280)], []), ([], [shifted(-100)])])
+def test_outside_tile_cannot_be_recovered_by_offset(first, second):
+    assert tiled(first, second).status == "failed"
+
+
+@pytest.mark.parametrize("x", [1050.1, 999.1, 1024.00005])
+@pytest.mark.parametrize("delta", [0, .001])
+def test_incomplete_match_accounts_for_local_fp32_rounding(x, delta):
+    incomplete = shifted(x, .95)
+    incomplete[4] = float("nan")
+    result = tiled([incomplete], [shifted(x-1024+delta)])
+    faces = list(result.observations.values())
+    assert len(faces) == (2 if delta else 1)
+    assert sum(bool(face.vectors) for face in faces) == 1
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("offset", [0, 1, -1])
+def test_closest_neighbour_wins_even_with_competing_match(weighted, reverse, offset):
+    if reverse:
+        result = tiled([shifted(1056+offset, .95)], [shifted(26, .75), shifted(32)], weighted=weighted)
+    else:
+        result = tiled([shifted(1050, .75), shifted(1056)], [shifted(32+offset, .95)], weighted=weighted)
+    first, second = sorted(result.observations.values(), key=lambda face: face.box)
+    assert first.box == (1050, 10, 1150, 110) and first.landmarks[0] == (1070, 40)
+    expected = 1056 + offset * (.95 / (.875 + .95) if weighted else 1)
+    assert second.box[0] == pytest.approx(expected)
+    assert second.landmarks[0][0] == pytest.approx(expected+20)
+
+
+def test_distinct_fp32_rows_at_same_y_origin_are_not_coincident():
+    incomplete = shifted(1050)
+    incomplete[4] = float("nan")
+    other = shifted(26)
+    other[1] = np.nextafter(np.float32(10), np.float32(11))
+    result = tiled([incomplete], [other])
+    assert len(result.observations) == 2
+
+
 def test_smaller_global_scales_both_axes_and_aligns_on_original():
     """The rounded detector height is 56. Its inverse differs from x."""
     request = replace(REQUEST, width=240, height=113, rgb=bytes(240*113*3))
@@ -165,8 +230,31 @@ def test_smaller_global_scales_both_axes_and_aligns_on_original():
     face, = result.observations.values()
     assert detector.calls[0][0] == (120, 56)
     assert face.box == (10, 0, 100, 113)
-    assert face.landmarks[0] == (30, 28.25)
+    assert face.landmarks[0] == pytest.approx((30.5, 28.7589285714))
     assert encoder.aligned[0][0] == (113, 240, 3)
+
+
+def test_resize_preserves_native_marker_centers():
+    """Colour two 2x2 footprints and find them after actual area reduction."""
+    rgb = np.zeros((224, 240, 3), np.uint8)
+    rgb[28:30, 30:32, 0] = 255
+    rgb[36:38, 70:72, 2] = 255
+
+    class Markers(Detector):
+        def detect(self, image):
+            assert image.shape == (112, 120, 3)
+            eyes = []
+            for channel in (2, 0):
+                (y, x), = np.argwhere(image[:, :, channel] == 255)
+                eyes.extend((x, y))
+            return 1, np.array([[5, 0, 45, 56, *eyes, 25, 28, 17, 42, 33, 42, .5]], np.float32)
+
+    encoder = Encoder([1, 0], [1, 0])
+    request = replace(REQUEST, width=240, height=224, rgb=rgb.tobytes())
+    result = session(Markers(), encoder, long_edge=120).analyze(request)
+    face, = result.observations.values()
+    assert face.landmarks[:2] == ((30.5, 28.5), (70.5, 36.5))
+    assert encoder.aligned[0][1][4:8] == [30.5, 28.5, 70.5, 36.5]
 
 
 def test_detector_failure_cannot_be_a_negative():
@@ -219,6 +307,89 @@ def test_reembed_unconfigured():
     assert hasattr(open_session(), "reembed")
     result = open_session().reembed(reembed_request())
     assert result.status == "unavailable" and result.operation == "reembed"
+
+
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
+@pytest.mark.parametrize("opposite", [True, False])
+def test_normalized_sum_rejects_residue_but_allows_tiny_features(operation, opposite):
+    pair = [[1, 1], [-3, -3]] if opposite else [[1e-40, 0], [1e-40, 0]]
+    active = session(Detector([FACE]), Encoder(*(pair * 2)))
+    if operation == "analyze":
+        face, = active.analyze(REQUEST).observations.values()
+        vectors, missing = face.vectors, face.missing
+    else:
+        result = active.reembed(reembed_request())
+        vectors, missing = result.vectors.get("first", {}), result.missing.get("first", {})
+    if opposite:
+        assert not vectors and missing == {"xy": "invalid-vector"}
+    else:
+        assert not missing and vectors == {"xy": struct.pack("<ff", 1, 0)}
+
+
+def test_flip_survives_recycled_crop_and_feature_storage():
+    class Recycling(Encoder):
+        scratch = np.zeros((1, 2), np.float32)
+
+        def feature(self, crop):
+            self.scratch[:] = super().feature(crop)
+            crop.fill(0)
+            return self.scratch
+
+    encoder = Recycling([1, 0], [0, 1])
+    face, = session(Detector([FACE]), encoder).analyze(REQUEST).observations.values()
+    assert encoder.edges[1] == ([0, 0, 0], [0, 0, 255])
+    assert struct.unpack("<2f", face.vectors["xy"]) == pytest.approx((.70710678, .70710678))
+
+
+@pytest.mark.parametrize("operation,method", [
+    ("analyze", "resize"), ("analyze", "setInputSize"), ("analyze", "detect"),
+    ("analyze", "cvtColor"), ("analyze", "feature"), ("reembed", "cvtColor"),
+    ("reembed", "alignCrop"), ("reembed", "Laplacian"), ("reembed", "flip"),
+    ("reembed", "feature"),
+])
+@pytest.mark.parametrize("code,status", [(cv2.Error.StsNoMem, "resource-limit"), (cv2.Error.StsError, "failed")])
+def test_native_errors_are_bounded(monkeypatch, operation, method, code, status):
+    detector, encoder = Detector([FACE]), Encoder(*([[1, 0]] * 4))
+    active = session(detector, encoder, long_edge=119 if method == "resize" else 120)
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(method)
+        error = cv2.error("private diagnostic")
+        error.code = code
+        raise error
+
+    owner = next(obj for obj in (detector, encoder, cv2) if hasattr(obj, method))
+    monkeypatch.setattr(owner, method, fail)
+    result = active.analyze(REQUEST) if operation == "analyze" else active.reembed(reembed_request())
+    assert calls == [method]
+    assert result.status == status and result.stage == "analysis"
+    assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize("eligible", [None, 0, 2])
+def test_reembed_converts_once_only_if_needed(monkeypatch, eligible):
+    request = reembed_request()
+    geometry = {} if eligible is None else dict(request.geometry)
+    if eligible is not None:
+        geometry = {"stale": replace(geometry["first"], detector="old"), **(geometry if eligible else {})}
+    conversions = []
+    convert = cv2.cvtColor
+
+    def count(image, code):
+        if code == cv2.COLOR_RGB2BGR:
+            conversions.append(image.shape)
+            if not eligible:
+                raise MemoryError
+        return convert(image, code)
+
+    monkeypatch.setattr(cv2, "cvtColor", count)
+    encoder = Encoder(*([[1, 0]] * 4))
+    result = session(Detector(), encoder).reembed(replace(request, geometry=geometry))
+    assert result.status == "ok"
+    assert result.missing == ({} if eligible is None else {"stale": {"xy": "incompatible-geometry"}})
+    assert len(result.vectors) == len(encoder.aligned) == (eligible or 0)
+    assert len(conversions) == int(bool(eligible))
 
 
 def test_reembed_binds_by_id_and_never_redetects():
@@ -326,11 +497,21 @@ def test_comparison_requires_explicit_consistent_settings(changes):
 
 
 @pytest.mark.parametrize("bad", [
-    [float("nan"), *FACE[1:]], [0, 0, -1, *FACE[3:]], FACE[:-1], [*FACE[:-1], float("inf")],
+    [float("nan"), *FACE[1:]], [0, 0, -1, *FACE[3:]], [*FACE[:-1], float("inf")],
 ])
 def test_malformed_detector_batch_is_atomic(bad):
     """A later corrupt detector row must invalidate earlier work."""
     result = session(Detector([FACE, bad]), Encoder([1, 0], [1, 0])).analyze(REQUEST)
+    assert result.status == "failed" and not hasattr(result, "observations")
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_rectangular_wrong_width_is_not_a_negative(count):
+    class WrongWidth(Detector):
+        def detect(self, image):
+            return 1, np.array([FACE[:-1]], np.float32)[:count]
+
+    result = session(WrongWidth(), Encoder()).analyze(REQUEST)
     assert result.status == "failed" and not hasattr(result, "observations")
 
 
