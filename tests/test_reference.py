@@ -336,17 +336,92 @@ def test_published_inclusive_centre_round_trip(vertical, weighted):
     assert face.vectors == {"xy": struct.pack("<ff", 1, 0)}
     assert all(type(v) is float for row in (face.box, *face.landmarks) for v in row)
     assert Fraction(face.landmarks[0][axis]) + Fraction(1, 2) >= Fraction(face.box[axis])
+    original = check_geometry_round_trip(active, request, face, detector, encoder)
+    assert original[4+axis] == float(np.float32(float(edge)-.5))
+
+
+def check_geometry_round_trip(active, request, face, detector, encoder):
+    """Re-embed the JSON geometry without detection and return the original crop row."""
     box, points = json.loads(json.dumps((face.box, face.landmarks)))
     stored = reembed_request()
-    geometry = replace(stored.geometry["first"], width=2028, height=2028,
+    geometry = replace(stored.geometry["first"], width=request.width, height=request.height,
                        box=tuple(box), landmarks=tuple(map(tuple, points)))
-    again = active.reembed(replace(stored, width=2028, height=2028, rgb=request.rgb,
+    again = active.reembed(replace(stored, width=request.width, height=request.height, rgb=request.rgb,
                                    geometry={"saved": geometry}))
     assert again.status == "ok" and again.vectors == {"saved": face.vectors}
     assert len(detector.calls) == 5
     (_, original), (_, repeated) = encoder.aligned
-    assert original[4+axis] == float(np.float32(float(edge)-.5))
     assert original[:-1] == repeated[:-1]
+    return original
+
+
+def midpoint_rows(direction, case):
+    """Project one eye near a midpoint on either side of 102 in a 1640px frame."""
+    h = 2**-17
+    top, tile_top = (100-h, 102.5-2*h) if case == "edge" else (96, 98)
+    first = [100, top, 100, 100, 120, 99.5+direction*h, 180, 130, 150, 150, 130, 170, 170, 170, .92]
+    tile = [102.5, tile_top, 102.5, 102.5, 123, 102+direction*2*h, 184.5, 133,
+            153.75, 153.75, 133, 174, 174, 174, .874]
+    if case == "tie":
+        first[-1], tile[-1] = .9375, .890625  # Exact 20:19 ratio in FP32.
+    if case == "adjust":
+        # The perpendicular inclusive edge rounds up past its binary64 centre.
+        first[0], first[4] = 125, 124.5
+        tile[0], tile[4] = 128+16*h, 127.5+16*h
+    return first, tile
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("direction,case", [
+    (-1, "edge"), (-1, "interior"), (1, "interior"), (1, "adjust"), (1, "tie"),
+])
+def test_fused_eye_rounds_directly_to_native(vertical, direction, case):
+    """Keep the nearest FP32 point through publication and stored geometry reuse."""
+    h = 2**-17
+    first, tile = midpoint_rows(direction, case)
+    detector = Detector([orient(first, vertical)], [orient(tile, vertical)], [], [], [])
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.08,
+                     weighted=True)
+    request = replace(REQUEST, width=1640, height=1640, rgb=bytes(1640**2*3))
+    result = active.analyze(request)
+    assert result.status == "ok", result
+    face, = result.observations.values()
+    assert face.vectors == {"xy": struct.pack("<ff", 1, 0)}
+    original = check_geometry_round_trip(active, request, face, detector, encoder)
+    axis = int(not vertical)
+    midpoint = 102+direction*1.5*h
+    # The global eye is 41/40 steps from 102 and the tile eye is two steps
+    # away. Only an exact tie should select the even endpoint two steps out.
+    a, b = (Fraction(float(np.float32(row[-1]))) for row in (first, tile))
+    steps = (a*Fraction(41, 40) + b*2)/(a+b)
+    tie = case == "tie"
+    assert Fraction(3, 2)-steps == (0 if tie else Fraction(1, 1203933040))
+    assert float(102+direction*steps*Fraction(h)) == midpoint
+    assert original[4+axis] == 102+direction*h*(2 if tie else 1)
+    assert face.landmarks[0][axis] == (midpoint if tie else math.nextafter(midpoint, 102))
+    # Keep full precision on unrelated coordinates, including in the slow path.
+    nose = (a*Fraction("153.7625")+b*Fraction("153.75"))/(a+b)
+    assert face.landmarks[2] == (float(nose), float(nose))
+    if case == "adjust":
+        left = (a*Fraction("128.125")+b*Fraction(tile[0]))/(a+b)
+        assert face.box[1-axis] == float(left)
+        assert face.landmarks[0][1-axis] == math.nextafter(float(left-Fraction(1, 2)), math.inf)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_fused_eye_inclusive_edge_score_neighbours(weighted):
+    """Increasing tile weight takes the eye below the midpoint and outside in FP32."""
+    h = 2**-17
+    first, tile = midpoint_rows(-1, "edge")
+    for score, eligible in zip(neighbours(.874), (True, True, not weighted)):
+        tile[-1] = score
+        face, = scaled_faces(1640, first, tile, weighted=weighted)
+        assert bool(face.vectors) == eligible
+        if eligible:
+            assert float(np.float32(face.landmarks[0][1])) == 102-h
+        else:
+            assert face.landmarks is None and face.missing == {"xy": "missing-landmarks"}
 
 
 @pytest.mark.parametrize("vertical", [False, True])

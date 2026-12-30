@@ -69,12 +69,28 @@ def _native_points(landmarks):
     return tuple(map(tuple, np.array(landmarks, np.float32).tolist()))
 
 
-def _validated_native_points(box, landmarks):
-    """Require eligibility both before and after the FP32 crop conversion."""
+def _crop_coordinate(value):
+    """Keep the closest binary64 coordinate that rounds directly to the intended FP32."""
+    rounded = float(value)
+    if not isinstance(value, Fraction) or value == rounded:
+        return rounded
+    # Every FP32 midpoint is exact in binary64. Only landing on one from
+    # the side opposite its even endpoint can cause a second rounding error.
+    toward = math.inf if value > rounded else -math.inf
+    step = math.nextafter(rounded, toward)
+    native, adjacent = float(np.float32(rounded)), float(np.float32(step))
+    if native != adjacent and rounded == (native+adjacent)/2:
+        return step
+    return rounded
+
+
+def _validated_crop_points(box, landmarks):
+    """Return publication and native coordinates after exact and FP32 checks."""
     if not _valid_points(box, landmarks):
         return None
-    native = _native_points(landmarks)
-    return native if _valid_points(box, native) else None
+    points = tuple((_crop_coordinate(x), _crop_coordinate(y)) for x, y in landmarks)
+    native = _native_points(points)
+    return (points, native) if _valid_points(box, native) else None
 
 
 def _publish_axis(low, high, values, native):
@@ -102,10 +118,10 @@ def _publish_axis(low, high, values, native):
 def _publish_geometry(box, landmarks):
     """Preserve exact and native eligibility through publication, including after fusion."""
     edges = tuple(map(float, box))
-    native = _validated_native_points(box, landmarks)
-    if native is None:
+    validated = _validated_crop_points(box, landmarks)
+    if validated is None:
         return edges, None
-    points = tuple((float(x), float(y)) for x, y in landmarks)
+    points, native = validated
     if _valid_points(edges, points) and _valid_points(edges, native):
         return edges, points
 
@@ -300,7 +316,7 @@ class Reference:
             and geometry.preprocessing == self.profile.preprocessing
             and geometry.revision == self.settings.geometry
             and (geometry.width, geometry.height) == (width, height)
-            and _validated_native_points(geometry.box, geometry.landmarks) is not None
+            and _validated_crop_points(geometry.box, geometry.landmarks) is not None
         )
 
     @_native_errors()
