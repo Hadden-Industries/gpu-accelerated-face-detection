@@ -4,10 +4,12 @@ Private little-endian pipe format. A uint64 proposal count precedes rows in
 canonical order. Each row has a uint64 source and degree, then that many
 (uint64 earlier index, binary64 displacement) edges. The response is one
 uint64 anchor per proposal or a single failure byte. EOF ends each message.
+Only exit zero validates the pipe. A failed send reports its failure via exit status.
 Only graph ordinals and costs cross the boundary.
 """
 
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -20,6 +22,9 @@ _INDEX = struct.Struct("<Q")
 _ROW = struct.Struct("<QQ")
 _EDGE = struct.Struct("<Qd")
 _RESOURCE_REPLIES = {"memory": b"M", "unspecified": b"R"}
+# Application-specific Windows statuses, separate from ordinary exits and NTSTATUS.
+_DELIVERY_EXITS = {b"M": 0x2047464D, b"R": 0x20474652, b"L": 0x2047464C, b"F": 0x20474646}
+_EXIT_REPLIES = {code: reply for reply, code in _DELIVERY_EXITS.items()}
 
 
 def _request(sources, matches, check):
@@ -105,10 +110,16 @@ def _exchange(data, check):
         raise
     check()
     if child.returncode:
+        # A failed flush can leave even a complete, plausible partition in the pipe.
+        if child.returncode in _EXIT_REPLIES:
+            return _EXIT_REPLIES[child.returncode]
         # Loader failures can precede Python startup. Match only known
         # NTSTATUS values, never ordinary exit codes as Win32 errors.
         status = child.returncode & 0xFFFFFFFF
-        if status == 0xC000009A:  # STATUS_INSUFFICIENT_RESOURCES
+        if status in (
+            0xC0000044,  # STATUS_QUOTA_EXCEEDED
+            0xC000009A,  # STATUS_INSUFFICIENT_RESOURCES
+        ):
             return b"R"
         if status in (
             0xC0000007,  # STATUS_PAGEFILE_QUOTA
@@ -193,4 +204,14 @@ if __name__ == "__main__":
         reply = _RESOURCE_REPLIES.get(_resource_kind(error), b"F")
     except Exception:
         reply = b"F"
-    sys.stdout.buffer.write(reply)
+    try:
+        stream = sys.stdout.buffer
+        if stream.write(reply) != len(reply):
+            raise OSError  # A prefix cannot safely be retried or extended.
+        stream.flush()
+    except Exception as error:
+        # Keep an earlier solve failure primary. Skip shutdown's implicit retry,
+        # which could append bytes or replace this exit status with 120.
+        if len(reply) != 1:
+            reply = _RESOURCE_REPLIES.get(_resource_kind(error), b"F")
+        os._exit(_DELIVERY_EXITS[reply])

@@ -225,10 +225,10 @@ def _resource_kind(error: BaseException) -> Literal["memory", "unspecified"] | N
     if isinstance(error, OSError):
         # A Windows code identifies the original failure before lossy errno translation.
         code = getattr(error, "winerror", None)
-        if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
+        if code in (1450, 1816):  # Neither system resources nor quota specifies memory.
             return "unspecified"
         # Allocation, pool, working set, pagefile and commit limits.
-        if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
+        if code in (8, 14, 635, 1451, 1452, 1453, 1454, 1455) or (
             code is None and error.errno == errno.ENOMEM
         ):
             return "memory"

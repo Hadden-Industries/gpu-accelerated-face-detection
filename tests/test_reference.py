@@ -902,6 +902,8 @@ runpy.run_module(sys.argv[1], run_name="__main__")
 
 
 @pytest.mark.parametrize("code,status,reason", [
+    (635, "resource-limit", "analysis-memory"),
+    (1816, "resource-limit", "analysis-parent-resource"),
     (1455, "resource-limit", "analysis-memory"),
     (None, "resource-limit", "analysis-memory"),
     (1450, "resource-limit", "analysis-parent-resource"),
@@ -1062,7 +1064,8 @@ def test_invalid_worker_reply_is_atomic(monkeypatch, reply, status, reason):
 @pytest.mark.parametrize("error,status,reason", [
     (OSError(errno.ENOMEM, "private"), "resource-limit", "analysis-memory"),
     *((OSError(0, "private", None, code), "resource-limit", "analysis-memory")
-      for code in (8, 14, 1451, 1452, 1453, 1454, 1455)),
+      for code in (8, 14, 635, 1451, 1452, 1453, 1454, 1455)),
+    (OSError(0, "private", None, 1816), "resource-limit", "analysis-launch-resource"),
     (OSError(0, "private", None, 1450), "resource-limit", "analysis-launch-resource"),
     (OSError(0, "private", None, 2), "unavailable", "dependency-unavailable"),
     (OSError(0, "private", None, 5), "failed", "analysis-failed"),
@@ -1115,12 +1118,89 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     assert not hasattr(result, "observations") and not encoder.aligned
 
 
+@pytest.mark.parametrize("phase,prior,code,exit_code,reason", [
+    ("write", None, None, 0x2047464D, "analysis-memory"),
+    ("prefix", None, 1816, 0x20474652, "analysis-worker-resource"),
+    ("flush", None, 635, 0x2047464D, "analysis-memory"),
+    ("short", None, None, 0x20474646, "analysis-failed"),
+    ("flush", None, 5, 0x20474646, "analysis-failed"),
+    ("write", "M", 1816, 0x2047464D, "analysis-memory"),
+    ("flush", "R", 635, 0x20474652, "analysis-worker-resource"),
+    ("write", "L", 635, 0x2047464C, "analysis-solver-limit"),
+    ("flush", "F", 635, 0x20474646, "analysis-failed"),
+    ("success", None, None, 0, None),
+])
+def test_assignment_reply_delivery(monkeypatch, phase, prior, code, exit_code, reason):
+    """Observe the real child and caller even when valid bytes precede a late failure."""
+    script = f"""
+import errno, os, runpy, sys
+from gpu_accelerated_face_detection import _association, _session
+phase, prior, code = {phase!r}, {prior!r}, {code!r}
+if prior:
+    def refuse(*args):
+        raise dict(M=MemoryError(), R=OSError(0, "private", None, 1816),
+                   L=_session._SolverLimit(), F=ValueError())[prior]
+    _association._partition = refuse
+out = sys.stdout
+def fail():
+    if code is None:
+        raise OSError(errno.ENOMEM, "private")
+    raise OSError(0, "private", None, code)
+class Reply:
+    written = False
+    @property
+    def buffer(self):
+        return self
+    def write(self, data):
+        if self.written or (data != prior.encode() if prior else len(data) != 80):
+            os._exit(99)  # Reject retries and unexpected solver results.
+        self.written = True
+        if phase == "write":
+            fail()
+        if phase in ("prefix", "short"):
+            count = out.buffer.write(data[:8])
+            out.buffer.flush()
+            if phase == "prefix":
+                fail()
+            return count
+        return out.buffer.write(data)
+    def flush(self):
+        out.buffer.flush()
+        if self.written and phase == "flush":
+            fail()  # Also fails on any interpreter shutdown retry.
+sys.stdout = Reply()
+runpy.run_module(sys.argv[1], run_name="__main__")
+"""
+    launch = subprocess.Popen
+    children = []
+
+    def inject(args, **kwargs):
+        child = launch([*args[:-2], "-c", script, args[-1]], **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", inject)
+    result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
+                                 [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+    child, = children
+    assert child.stdin.closed and child.stdout.closed
+    if reason is None:
+        assert result.status == "ok"
+        assert sorted(face.box[0] for face in result.observations.values()) == [1049.5, 1049.5, 1060, 1060]
+    else:
+        status = "failed" if reason == "analysis-failed" else "resource-limit"
+        assert (result.status, result.reason) == (status, reason)
+        assert "private" not in repr(result) and not hasattr(result, "observations") and not encoder.aligned
+    assert child.returncode == exit_code
+
+
 @pytest.mark.parametrize("code,status,reason", [
     *((code, "resource-limit", "analysis-memory") for code in (
         0xC000012D, 0xC000012D - 2**32, 0xC0000017, 0xC0000007, 0xC000012C, 0xC00000A1, 0xC00002C8,
     )),
     (0xC000009A, "resource-limit", "analysis-worker-resource"),
-    *((code, "failed", "analysis-failed") for code in (8, 14, 0xC0000005)),
+    (0xC0000044, "resource-limit", "analysis-worker-resource"),
+    *((code, "failed", "analysis-failed") for code in (8, 14, 120, 635, 1816, 0x20474650, 0xC0000005)),
 ])
 def test_assignment_loader_exit(monkeypatch, code, status, reason):
     """A loader can terminate before Python can send any reply."""
@@ -1944,7 +2024,8 @@ def test_verified_reference_load_failure_disables_both_operations(code, status, 
 
 @pytest.mark.parametrize("stage", ["load", "analysis"])
 @pytest.mark.parametrize("code,status,suffix", [
-    *((code, "resource-limit", "memory") for code in (8, 14, 1451, 1452, 1453, 1454, 1455, None)),
+    *((code, "resource-limit", "memory") for code in (8, 14, 635, 1451, 1452, 1453, 1454, 1455, None)),
+    (1816, "resource-limit", "parent-resource"),
     (1450, "resource-limit", "parent-resource"),
     (5, "failed", "failed"),
     (2, "unavailable", None),
@@ -1958,7 +2039,7 @@ def test_parent_os_failure(stage, code, status, suffix):
             raise OSError(errno.ENOMEM, "private path")
         error = OSError(0, "private path", None, code)
         # A conflicting translation must never override the original Windows error.
-        error.errno = errno.ENOMEM if code in (1450, 5, 2) else errno.EINVAL
+        error.errno = errno.ENOMEM if code in (1450, 1816, 5, 2) else errno.EINVAL
         raise error
 
     class Interrupted(Encoder):
