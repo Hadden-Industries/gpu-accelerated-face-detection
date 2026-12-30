@@ -213,6 +213,10 @@ class _LaunchResourceLimit(Exception):
     """Windows lacked resources to launch a worker without specifying memory."""
 
 
+class _WorkerResourceLimit(Exception):
+    """A created worker exhausted an unspecified Windows resource."""
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage,
 ) -> tuple[FailureStatus, str]:
@@ -223,6 +227,8 @@ def _failure(
         return "resource-limit", f"{stage}-solver-limit"
     if isinstance(error, _LaunchResourceLimit):
         return "resource-limit", f"{stage}-launch-resource"
+    if isinstance(error, _WorkerResourceLimit):
+        return "resource-limit", f"{stage}-worker-resource"
     if isinstance(error, MemoryError):
         return "resource-limit", f"{stage}-memory"
     if isinstance(error, ImportError):

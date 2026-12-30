@@ -112,6 +112,46 @@ def test_invalid_embedding_retains_detection(other):
     assert not face.vectors and face.missing == {"xy": "invalid-vector"}
 
 
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
+@pytest.mark.parametrize("small,rounded", [(2**-60, 0.), (3 * 2**-51, 2**-149)])
+def test_embedding_rounds_tiny_components(operation, small, rounded):
+    """Round to zero or the least FP32 subnormal even under strict caller settings."""
+    feature = [2**100, small]
+    encoder = Encoder(feature, feature)
+    active = session(Detector([FACE]), encoder)
+    expected = {"xy": struct.pack("<ff", 1, rounded)}
+    with np.errstate(all="raise"):
+        strict = np.geterr()
+        if operation == "analyze":
+            result = active.analyze(REQUEST)
+            assert result.status == "ok", result
+            face, = result.observations.values()
+            assert face.vectors == expected
+        else:
+            request = reembed_request()
+            result = active.reembed(replace(request, geometry={"first": request.geometry["first"]}))
+            assert result.status == "ok", result
+            assert result.vectors == {"first": expected}
+        assert np.geterr() == strict
+
+
+def test_subnormal_crop_coordinate_under_strict_settings():
+    """Preserve subnormal rounding when converting stored coordinates to the native row."""
+    from gpu_accelerated_face_detection._reference import _publish_geometry
+
+    request = reembed_request()
+    face = request.geometry["first"]
+    # Just above the FP32 midpoint, but exactly on it when rounded to binary64.
+    x = Fraction(2**-150) + Fraction(2**-205)
+    encoder = Encoder([1, 0], [1, 0])
+    with np.errstate(all="raise"):
+        box, points = _publish_geometry((0, 5, 100, 105), ((x, 40), *face.landmarks[1:]))
+        stored = replace(face, box=box, landmarks=points)
+        result = session(Detector(), encoder).reembed(replace(request, geometry={"first": stored}))
+    assert result.status == "ok", result
+    assert encoder.aligned[0][1][4] == 2**-149
+
+
 def test_quality_measurements_are_separate_from_confidence():
     """A high-scoring flat, dark crop gives no evidence of sharpness."""
     result = session(Detector([FACE]), Encoder([1, 2], [1, 2])).analyze(
@@ -887,6 +927,119 @@ def test_assignment_launch_failure(monkeypatch, error, status, reason):
                                  [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
     assert (result.status, result.reason) == (status, reason)
     assert not hasattr(result, "observations") and not encoder.aligned
+
+
+@pytest.mark.parametrize("phase,code,status,reason", [
+    ("import", 1455, "resource-limit", "analysis-memory"),
+    ("partition", 14, "resource-limit", "analysis-memory"),
+    ("import", 1450, "resource-limit", "analysis-worker-resource"),
+    ("partition", 1450, "resource-limit", "analysis-worker-resource"),
+    ("import", 5, "failed", "analysis-failed"),
+])
+def test_assignment_worker_os_error(monkeypatch, phase, code, status, reason):
+    """Inject native errors inside the isolated worker without exhausting memory."""
+    launch = subprocess.Popen
+    script = f"""
+import runpy, sys
+def refuse(*args):
+    raise OSError(0, "private", None, {code})
+if {phase!r} == "import":
+    class FailImport:
+        def find_spec(self, name, *args):
+            if name == "scipy":
+                refuse()
+    sys.meta_path.insert(0, FailImport())
+else:
+    from gpu_accelerated_face_detection import _association
+    _association._partition = refuse
+runpy.run_module(sys.argv[1], run_name="__main__")
+"""
+
+    def inject(args, **kwargs):
+        return launch([*args[:-2], "-c", script, args[-1]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", inject)
+    result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
+                                 [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+    assert (result.status, result.reason) == (status, reason)
+    assert not hasattr(result, "observations") and not encoder.aligned
+
+
+@pytest.mark.parametrize("code,status,reason", [
+    *((code, "resource-limit", "analysis-memory") for code in (
+        0xC000012D, 0xC000012D - 2**32, 0xC0000017, 0xC0000007, 0xC000012C, 0xC00000A1, 0xC00002C8,
+    )),
+    (0xC000009A, "resource-limit", "analysis-worker-resource"),
+    *((code, "failed", "analysis-failed") for code in (8, 14, 0xC0000005)),
+])
+def test_assignment_loader_exit(monkeypatch, code, status, reason):
+    """A loader can terminate before Python can send any reply."""
+    from unittest.mock import MagicMock
+
+    child = MagicMock(returncode=code)
+    child.communicate.return_value = b"", None
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+    result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
+                                 [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+    child.communicate.assert_called_once()
+    assert (result.status, result.reason) == (status, reason)
+    assert not hasattr(result, "observations") and not encoder.aligned
+
+
+def test_tiled_single_source_skips_graph(monkeypatch):
+    """Keep every overlapping proposal in canonical order without a same-pass sweep."""
+    from gpu_accelerated_face_detection import _association
+
+    sweeps = []
+    comparisons = 0
+    sweep, compatible = _association._prior_matches, _association._compatible
+
+    def observe_sweep(faces, settings, check):
+        sweeps.append(len(faces))
+        return sweep(faces, settings, check)
+
+    def compare(*args):
+        nonlocal comparisons
+        comparisons += 1
+        return compatible(*args)
+
+    monkeypatch.setattr(_association, "_prior_matches", observe_sweep)
+    monkeypatch.setattr(_association, "_compatible", compare)
+    scores = [i/1024 for i in range(1000)]
+    rows = [[*FACE[:4], *([math.nan] * 10), score] for score in scores]
+    caller = session(Detector(rows, []), Encoder(), tiles=True, minimum_iou=.7, point_tolerance=.08)
+    result = caller.analyze(REQUEST)
+    assert result.status == "ok", result
+    assert [face.score for face in result.observations.values()] == scores[::-1]
+    empty = caller.analyze(REQUEST)
+    assert empty.status == "ok" and not empty.observations
+    tile = tiled([], [shifted(36), shifted(26)])
+    assert [face.box[0] for face in tile.observations.values()] == [1050, 1060]
+    assert (sweeps, comparisons) == ([], 0)
+
+    mixed = tiled([shifted(1050)], [shifted(26)])
+    assert len(mixed.observations) == 1
+    assert sweeps == [2] and comparisons == 1
+
+
+def test_tiled_single_source_checks_between_proposals():
+    """Interrupt even a graph-free traversal after its first yield."""
+    from concurrent.futures import CancelledError
+    from gpu_accelerated_face_detection._association import Detection, associate
+
+    cancelled = False
+
+    def check():
+        if cancelled:
+            raise CancelledError
+
+    settings = analysis.ReferenceSettings(tiles=True, minimum_iou=.7, point_tolerance=.08)
+    face = Detection((10, 5, 100, 105), None, .875, 1)
+    faces = associate([face, face], settings, check)
+    assert next(faces) == face
+    cancelled = True
+    with pytest.raises(CancelledError):
+        next(faces)
 
 
 def test_isolated_proposals_do_not_start_worker(monkeypatch):

@@ -280,7 +280,11 @@ class Reference:
             if flipped is not None:
                 # Only sums of normalized views have a known rounding scale.
                 vector = _unit(original + flipped, minimum_norm=4 * math.ulp(1.))
-        return None if vector is None else vector.astype("<f4").tobytes()
+        if vector is None:
+            return None
+        # A finite unit vector can have components that round to subnormals or zero.
+        with np.errstate(under="ignore"):
+            return vector.astype("<f4").tobytes()
 
     def _observe(self, image: np.ndarray, face: Detection) -> Observation:
         """Measure quality before embedding can recycle the aligned pixels."""

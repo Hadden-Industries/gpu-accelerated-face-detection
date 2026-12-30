@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 
-from ._session import _LaunchResourceLimit, _SolverLimit
+from ._session import _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit
 
 
 _INDEX = struct.Struct("<Q")
@@ -33,6 +33,20 @@ def _request(sources, matches, check):
     return bytes(data)
 
 
+def _resource_reply(error: OSError) -> bytes | None:
+    """Use the same bounded resource signals at process creation and inside the worker."""
+    # Prefer the native code over Python's lossy errno translation.
+    code = getattr(error, "winerror", None)
+    if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
+        return b"R"
+    # Allocation, pool, working set, pagefile and commit limits.
+    if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
+        code is None and error.errno == errno.ENOMEM
+    ):
+        return b"M"
+    return None
+
+
 def _exchange(data, check):
     """Poll during pipe transfer, interpreter startup and opaque solver calls."""
     check()
@@ -43,16 +57,12 @@ def _exchange(data, check):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
     except OSError as error:
-        # Prefer the native code over Python's lossy errno translation.
-        code = getattr(error, "winerror", None)
-        if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
+        reply = _resource_reply(error)
+        if reply is None:
+            raise
+        if reply == b"R":
             raise _LaunchResourceLimit from None
-        # Allocation, pool, working set, pagefile and commit limits.
-        if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
-            code is None and error.errno == errno.ENOMEM
-        ):
-            raise MemoryError from None
-        raise
+        return reply
     with child:
         try:
             while True:
@@ -71,6 +81,20 @@ def _exchange(data, check):
             raise
         check()
         if child.returncode:
+            # Loader failures can precede Python startup. Match only known
+            # NTSTATUS values, never ordinary exit codes as Win32 errors.
+            status = child.returncode & 0xFFFFFFFF
+            if status == 0xC000009A:  # STATUS_INSUFFICIENT_RESOURCES
+                return b"R"
+            if status in (
+                0xC0000007,  # STATUS_PAGEFILE_QUOTA
+                0xC0000017,  # STATUS_NO_MEMORY
+                0xC00000A1,  # STATUS_WORKING_SET_QUOTA
+                0xC000012C,  # STATUS_PAGEFILE_QUOTA_EXCEEDED
+                0xC000012D,  # STATUS_COMMITMENT_LIMIT
+                0xC00002C8,  # STATUS_COMMITMENT_MINIMUM
+            ):
+                return b"M"
             raise RuntimeError
         return output
 
@@ -83,6 +107,8 @@ def solve(sources, matches, check):
         raise _SolverLimit
     if output == b"M":
         raise MemoryError
+    if output == b"R":
+        raise _WorkerResourceLimit
     if len(output) != len(sources) * _INDEX.size:
         raise ValueError
     groups = {}
@@ -141,6 +167,8 @@ if __name__ == "__main__":
         reply = b"L"
     except MemoryError:
         reply = b"M"
+    except OSError as error:
+        reply = _resource_reply(error) or b"F"
     except Exception:
         reply = b"F"
     sys.stdout.buffer.write(reply)

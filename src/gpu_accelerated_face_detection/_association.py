@@ -538,6 +538,12 @@ def associate(
     faces = sorted(proposals, key=lambda face: (
         face.source, face.box, face.landmarks or (), -face.score, face.intervals,
     ))
+    # Source is the primary sort key. A single pass cannot have any edges.
+    if not faces or faces[0].source == faces[-1].source:
+        for face in faces:
+            check()
+            yield face
+        return
     groups = _groups(faces, settings, check)
     for anchor in sorted(groups):
         check()
