@@ -7,9 +7,10 @@ from fractions import Fraction
 from itertools import combinations, groupby, product
 import math
 
+import networkx as nx
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import connected_components, min_weight_full_bipartite_matching
+from scipy.sparse.csgraph import connected_components
 
 from .analysis import ReferenceSettings
 
@@ -113,11 +114,10 @@ def _prior_matches(faces, settings, check):
 
 def _assign_pass(indices, groups, matches, check):
     """Maximise one-to-one matches, then minimise total mean group displacement."""
-    rows, columns, costs = [], [], []
-    # Only anchors of compatible groups need columns. Every other member
-    # must also match, so a chain through an ambiguous face cannot join them.
-    anchors = {}
-    for row, index in enumerate(indices):
+    # Earlier anchors and current proposals occupy disjoint ranges of the
+    # canonical face order. Only complete-link edges enter the graph.
+    graph = nx.Graph(backend="networkx")
+    for index in indices:
         check()
         neighbours = matches[index]
         for anchor in sorted(neighbours):
@@ -125,26 +125,48 @@ def _assign_pass(indices, groups, matches, check):
             group = groups.get(anchor)
             if group is None or not all(member in neighbours for member in group):
                 continue
-            rows.append(row)
-            columns.append(anchors.setdefault(anchor, len(anchors)))
-            costs.append(math.fsum(neighbours[member] for member in group) / len(group))
-    if not costs:
-        return {}
-    # A common scale preserves relative costs. Real edges cost 1..2 (sparse
-    # zero means absent). A private unmatched column costs more than every
-    # row's real edge combined, so one extra match beats any distance saving.
-    count = len(indices)
-    scale = max(costs) or 1.
-    weights = [1. + cost / scale for cost in costs] + [2.*count + 1.] * count
-    rows.extend(range(count))
-    columns.extend(range(len(anchors), len(anchors)+count))
-    graph = csr_array((weights, (rows, columns)), shape=(count, len(anchors)+count))
+            # Preserve the measured binary64 distances even when the mean
+            # would round two strictly different costs to the same float.
+            total = sum(Fraction(neighbours[member]) for member in group)
+            graph.add_edge(anchor, index, cost=total / len(group))
+
+    assignment = {}
     check()
-    assigned_rows, assigned_columns = min_weight_full_bipartite_matching(graph)
+    for part in nx.connected_components(graph, backend="networkx"):
+        check()
+        # A single edge or star can supply exactly one pair. Neighbours
+        # were inserted in canonical order, including for a true tie.
+        centre = next((node for node in part if graph.degree[node] == len(part)-1), None)
+        if centre is not None:
+            best = None
+            for other, data in graph[centre].items():
+                check()
+                if best is None or data["cost"] < best:
+                    best, peer = data["cost"], other
+            assignment[max(centre, peer)] = min(centre, peer)
+            continue
+
+        # A common denominator per component gives the solver integer-only
+        # arithmetic. Cardinality is a separate objective, so even zero-cost
+        # edges and unmatched proposals require no offset or penalty.
+        denominator = 1
+        edges = graph.edges(sorted(part), data="cost")
+        for _, _, cost in edges:
+            check()
+            denominator = math.lcm(denominator, cost.denominator)
+        component = nx.Graph(backend="networkx")
+        for anchor, index, cost in edges:
+            check()
+            weight = -cost.numerator * (denominator // cost.denominator)
+            component.add_edge(anchor, index, weight=weight)
+        check()
+        pairs = nx.max_weight_matching(component, maxcardinality=True, backend="networkx")
+        check()
+        for u, v in pairs:
+            check()
+            assignment[max(u, v)] = min(u, v)
     check()
-    targets = list(anchors)
-    return {indices[row]: targets[column] for row, column in zip(assigned_rows, assigned_columns)
-            if column < len(targets)}
+    return assignment
 
 
 def _components(matches, check):
@@ -164,15 +186,44 @@ def _components(matches, check):
     return parts.values()
 
 
-def _joint_groups(indices, faces, matches, check):
+def _cost_digits(weights, selected, limits, constraint, check):
+    """Append sparse base-256 addition equations, returning low-to-high digit columns."""
+    digits = []
+    carry = None
+    bound = selected * max(weights.values())
+    while bound:
+        check()
+        shift = 8 * len(digits)
+        digit = len(limits)
+        digits.append(digit)
+        limits.append(255)
+        terms = [(digit, -1)]
+        for column, weight in weights.items():
+            check()
+            coefficient = (weight >> shift) & 255
+            if coefficient:
+                terms.append((column, coefficient))
+        if carry is not None:
+            terms.append((carry, 1))
+        bound >>= 8
+        if bound:
+            # At most one carry unit per selected edge. The remaining
+            # high digits of the total bound can be tighter still.
+            carry = len(limits)
+            limits.append(min(selected, bound))
+            terms.append((carry, -256))
+        constraint(terms, 0, 0)
+    return digits
+
+
+def _joint_groups(indices, faces, matches, incumbent, check):
     """Minimise complete-link groups in one unresolved multi-pass component.
 
     A binary variable assigns a member to itself or an earlier compatible
-    anchor. Opening one anchor costs more than all possible displacement
-    savings, so distance breaks ties only among minimum-count solutions.
+    anchor. Only a strict count improvement replaces the canonical grouping.
+    Among improvements of minimum count, minimise total anchor displacement.
     """
-    scale = max(max(matches[i].values(), default=0.) for i in indices) or 1.
-    costs, pairs = [], []
+    distances, pairs = {}, []
     candidates = {i: defaultdict(list) for i in indices}
     diagonal = {}
     values, columns, offsets = [], [], [0]
@@ -191,12 +242,11 @@ def _joint_groups(indices, faces, matches, check):
         check()
         diagonal[member] = len(pairs)
         pairs.append((member, member))
-        costs.append(len(indices) + 1.)
         for anchor in sorted(matches[member]):
             check()
             candidates[anchor][faces[member].source].append((member, len(pairs)))
+            distances[len(pairs)] = Fraction(matches[member][anchor])
             pairs.append((anchor, member))
-            costs.append(matches[member][anchor] / scale)
         constraint(((j, 1) for j in range(diagonal[member], len(pairs))), 1, 1)
 
     for anchor, sources in candidates.items():
@@ -212,22 +262,77 @@ def _joint_groups(indices, faces, matches, check):
                 if i not in matches[j]:
                     constraint(((u, 1), (v, 1)), -math.inf, 1)
 
-    matrix = csr_array((values, columns, offsets), shape=(len(lower), len(costs)))
-    check()
-    result = milp(costs, integrality=1, bounds=Bounds(0, 1),
-                  constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
-    check()
-    if not result.success:
-        raise ValueError
+    limits = [1] * len(pairs)
+
+    def solve(objective):
+        """Minimise a sum of integer variables and check the rounded witness exactly."""
+        costs = [0] * len(limits)
+        for column in objective:
+            costs[column] = 1
+        matrix = csr_array((values, columns, offsets), shape=(len(lower), len(limits)))
+        check()
+        result = milp(costs, integrality=1, bounds=Bounds(0, limits),
+                      constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
+        check()
+        if not result.success:
+            raise ValueError
+        solution = []
+        for value, limit in zip(result.x, limits, strict=True):
+            check()
+            integer = round(value)
+            if abs(value-integer) > 1e-6 or not 0 <= integer <= limit:
+                raise ValueError
+            solution.append(integer)
+        for row, (lo, hi) in enumerate(zip(lower, upper)):
+            check()
+            total = sum(values[j] * solution[columns[j]] for j in range(offsets[row], offsets[row+1]))
+            if not lo <= total <= hi:
+                raise ValueError
+        if not math.isclose(result.fun, sum(solution[j] for j in objective), rel_tol=0, abs_tol=1e-6):
+            raise ValueError
+        return solution
+
+    solution = solve(diagonal.values())
+    count = sum(solution[j] for j in diagonal.values())
+    if count > incumbent:
+        raise ValueError  # The preliminary grouping is a feasible bound.
+    if count == incumbent:
+        return None
+
+    # Fixed count means exactly n-count non-diagonal edges. Subtract their
+    # common minimum and divide out common factors before forming digits.
+    selected = len(indices) - count
+    minimum = min(distances.values())
+    scale = max(cost.denominator for cost in distances.values())  # Binary64 powers of two.
+    weights = {}
+    divisor = 0
+    for column, cost in distances.items():
+        check()
+        weights[column] = int((cost - minimum) * scale)
+        divisor = math.gcd(divisor, weights[column])
+    if divisor:
+        constraint(((j, 1) for j in diagonal.values()), count, count)
+        # Optimise from high to low, fixing each optimum before the next.
+        # No float objective has to distinguish adjacent binary64 costs.
+        for column in weights:
+            check()
+            weights[column] //= divisor
+        digits = _cost_digits(weights, selected, limits, constraint, check)
+        for digit in reversed(digits):
+            solution = solve([digit])
+            constraint([(digit, 1)], solution[digit], solution[digit])
+        encoded = sum(solution[j] << (8*i) for i, j in enumerate(digits))
+        actual = sum(cost for j, cost in distances.items() if solution[j])
+        if (actual - selected * minimum) * scale != encoded * divisor:
+            raise ValueError
+
     groups = {}
     assigned = set()
-    for (anchor, member), value in zip(pairs, result.x, strict=True):
+    for (anchor, member), value in zip(pairs, solution):
         check()
-        # Allow numerical residue only at a binary endpoint. Independently
-        # verify exact coverage and compatibility before publishing any row.
-        if abs(value) <= 1e-6:
+        if not value:
             continue
-        if not math.isclose(value, 1., abs_tol=1e-6) or member in assigned:
+        if member in assigned:
             raise ValueError
         if anchor == member:
             groups[anchor] = []
@@ -235,7 +340,7 @@ def _joint_groups(indices, faces, matches, check):
             raise ValueError
         groups[anchor].append(member)
         assigned.add(member)
-    if len(assigned) != len(indices):
+    if len(assigned) != len(indices) or len(groups) != count:
         raise ValueError
     return groups
 
@@ -276,10 +381,8 @@ def associate(
             anchors = [i for i in part if i in groups]
             if len(anchors) <= max(2, max(counts.values())):
                 continue
-            revised = _joint_groups(part, faces, matches, check)
-            if len(revised) > len(anchors):
-                raise ValueError  # The preliminary grouping is a feasible bound.
-            if len(revised) < len(anchors):
+            revised = _joint_groups(part, faces, matches, len(anchors), check)
+            if revised is not None:
                 for anchor in anchors:
                     del groups[anchor]
                 groups.update(revised)

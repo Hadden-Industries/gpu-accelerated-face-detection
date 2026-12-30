@@ -5,7 +5,7 @@ requires-python = ">=3.15.3"
 dependencies = []
 
 [project.optional-dependencies]
-reference = ["numpy==2.6.0", "opencv-python-headless==5.1.0.95", "scipy==1.18.1"]
+reference = ["networkx==3.7", "numpy==2.6.0", "opencv-python-headless==5.1.0.95", "scipy==1.18.1"]
 
 [build-system]
 requires = ["uv_build==0.14.0"]

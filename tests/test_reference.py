@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from fractions import Fraction
-from itertools import combinations
+from itertools import combinations, product
 import json
 import math
 import struct
@@ -214,6 +214,97 @@ def test_closest_neighbour_wins_even_with_competing_match(weighted, reverse, off
     expected = 1056 + offset * (.95 / (.875 + .95) if weighted else 1)
     assert second.box[0] == pytest.approx(expected)
     assert second.landmarks[0][0] == pytest.approx(expected+20)
+
+
+@pytest.mark.parametrize("weighted,swap,reverse,index,ulps", list(product(
+    (False, True), (False, True), (False, True), (0, 1), (1, 2),
+)))
+def test_distinct_tile_displacements(weighted, swap, reverse, index, ulps):
+    """Only the farther reflection survives unmerged, even one FP32 step above y=1."""
+    pair = [shifted(x - (1024 if swap else 0), .5) for x in (1050, 1058)]
+    single = shifted(1054 if swap else 30, .95)
+    for row in (*pair, single):
+        row[1] = 1
+    top = pair[index][1] = 1 + ulps * 2**-23
+    if reverse:
+        pair.reverse()
+    result = tiled([single], pair, weighted=weighted) if swap else tiled(pair, [single], weighted=weighted)
+    assert result.status == "ok"
+    survivor, merged = sorted(result.observations.values(), key=lambda face: face.score)
+    left = (1050, 1058)[index]
+    assert survivor.box == (left, top, left+100, top+100)
+    assert survivor.landmarks == tuple(zip(shifted(left)[4:14:2], shifted(left)[5:14:2]))
+    x = 1054 + (4 - 8*index) * .5 / (.5 + float(np.float32(.95))) if weighted else 1054
+    assert merged.box == pytest.approx((x, 1, x+100, 101), rel=0, abs=1e-10)
+    assert merged.landmarks[0] == pytest.approx((x+20, 40), rel=0, abs=1e-10)
+
+
+@pytest.mark.parametrize("rows", [
+    [[(0.,), (0.,)], [(0.,), (0.,)]],
+    [[(math.nextafter(28., 29.),), (28.,)], [(28.,), (28.,)]],
+    [[(28.,), (math.nextafter(28., 29.),)], [(28.,), (28.,)], [None, (29.,)]],
+    [[(0.,), (2.**100,)], [(2.**100,), None]],
+    [[(2.**100,), (2.**100,)], [(2.**-100,), (2.**-99,)]],
+    [[(28., math.nextafter(28., 29.)), (28.,)], [(28., 28.), (28.,)]],
+    [[(1., 1., 2.), (1.,)], [(1., 1., 2.), (math.nextafter(1., 2.),)]],
+])
+def test_sparse_assignment_against_exhaustive_means(rows):
+    """Enumerate all partial injections, charging each group its exact mean distance."""
+    from gpu_accelerated_face_detection._association import _assign_pass
+
+    groups, matches = {}, []
+    for distances in rows[0]:
+        start = len(matches)
+        groups[start] = list(range(start, start + len(distances)))
+        matches.extend({} for _ in distances)
+    indices = range(len(matches), len(matches) + len(rows))
+    for row in rows:
+        matches.append({member: cost for group, distances in zip(groups.values(), row)
+                        if distances for member, cost in zip(group, distances, strict=True)})
+
+    def objective(choice):
+        means = [sum(map(Fraction, row[column])) / len(row[column])
+                 for row, column in zip(rows, choice) if column is not None]
+        return -len(means), sum(means)
+
+    options = [[None, *(i for i, costs in enumerate(row) if costs)] for row in rows]
+    expected = min(objective(choice) for choice in product(*options)
+                   if len(set(choice) - {None}) == len(rows) - choice.count(None))
+    assignment = _assign_pass(indices, groups, matches, lambda: None)
+    actual = [list(groups).index(assignment[i]) if i in assignment else None for i in indices]
+    assert len(set(assignment.values())) == len(assignment)
+    assert objective(actual) == expected
+
+
+@pytest.mark.parametrize("status", ["failed", "resource-limit", "cancelled"])
+def test_sparse_assignment_failure_is_atomic(monkeypatch, status):
+    """A solver exception or cancellation before publication invalidates the batch."""
+    from concurrent.futures import CancelledError
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.nx.max_weight_matching
+    called = False
+
+    def interrupt(*args, **kwargs):
+        nonlocal called
+        called = True
+        if status == "resource-limit":
+            raise MemoryError
+        if status == "failed":
+            raise ValueError
+        return solve(*args, **kwargs)
+
+    def check():
+        if called:
+            raise CancelledError
+
+    monkeypatch.setattr(_association.nx, "max_weight_matching", interrupt)
+    detector = Detector([], [shifted(1050), shifted(1056)], [shifted(26), shifted(32)])
+    encoder = Encoder([1, 0], [1, 0])
+    result = session(detector, encoder, check, tiles=True, minimum_iou=.7,
+                     point_tolerance=.08).analyze(panorama(2304))
+    assert called and result.status == status and not hasattr(result, "observations")
+    assert not encoder.aligned
 
 
 @pytest.mark.parametrize("weighted,iou", [(True, .7), (False, .8)])
@@ -541,6 +632,59 @@ def test_third_pass_can_revise_an_earlier_pair(left, suppressed, fused, weighted
     assert len(encoder.aligned) == len(expected)
 
 
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("delta", [2**-23, 2**-10])
+def test_joint_reassignment_preserves_distinct_costs(index, delta):
+    """The second tile needs the centre, so the first must take the nearer side."""
+    def row(x, y, score):
+        return [x, y, 100, 100, x+30, y+30, x+70, y+30, x+50, y+50,
+                x+35, y+70, x+65, y+70, score]
+
+    sides = [row(1050, 1, .8), row(1054, 4, .8), row(1058, 1, .8)]
+    sides[index][1] += delta
+    global_rows = [[*(v/2 for v in face[:4]), *(v/2-.25 for v in face[4:14]), face[-1]]
+                   for face in sides]
+    detector = Detector(global_rows, [row(1054, 1, .95)], [row(30, 7, .95)])
+    encoder = Encoder(*([[1, 0]] * 10))
+    result = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.045,
+                     long_edge=1152).analyze(panorama(2304))
+    assert result.status == "ok" and len(result.observations) == 3
+    survivor = min(result.observations.values(), key=lambda face: face.score)
+    x = sides[index][0]
+    assert survivor.box == (x, 1+delta, x+100, 101+delta)
+    assert survivor.landmarks[0] == (x+30, 31)
+
+
+@pytest.mark.parametrize("farther", [0, 2])
+@pytest.mark.parametrize("near,far,centre", [
+    (28., math.nextafter(28., 29.), 21.),
+    (255., 256., 255.),  # Three low bytes carry into the next digit.
+])
+def test_joint_clique_against_exact_partitions(farther, near, far, centre):
+    """Two later passes must share the centre, leaving a strict choice for pass one."""
+    from gpu_accelerated_face_detection._association import Detection, _joint_groups
+
+    faces = [Detection((0, 0, 100, 100), None, .8, source) for source in (0, 0, 0, 1, 2, 3)]
+    matches = [{}, {}, {}, {0: near, 1: centre, 2: near}, {1: centre}, {1: centre, 4: 0.}]
+    matches[3][farther] = far
+
+    def objective(anchors):
+        return len(set(anchors)), sum(Fraction(matches[i][a])
+                                     for i, a in enumerate(anchors) if a != i)
+
+    # Each member either opens its own group or joins an earlier neighbour.
+    # Within each group every two members must also be neighbours.
+    choices = [[i, *edges] for i, edges in enumerate(matches)]
+    expected = min(objective(roots) for roots in product(*choices)
+                   if all(roots[a] == a for a in roots)
+                   and all(roots[i] != roots[j] or i in matches[j]
+                           for i, j in combinations(range(len(faces)), 2)))
+    groups = _joint_groups(range(len(faces)), faces, matches, 4, lambda: None)
+    assert groups[1] == [1, 4, 5]
+    actual = {i: a for a, group in groups.items() for i in group}
+    assert objective([actual[i] for i in range(len(faces))]) == expected
+
+
 def test_joint_solver_only_receives_the_unresolved_component(monkeypatch):
     """A second seam pair and an isolated bystander require no extra variables."""
     from gpu_accelerated_face_detection import _association
@@ -556,21 +700,25 @@ def test_joint_solver_only_receives_the_unresolved_component(monkeypatch):
     result, _ = three_pass([shifted(1052), shifted(1062), shifted(1160), shifted(200)],
                            [shifted(23), shifted(38), shifted(136)], True)
     assert sorted(face.box[0] for face in result.observations.values()) == [200, 1049.5, 1060, 1160]
-    assert sizes == [10]  # Five possible anchors and five compatible edges.
+    # Five possible anchors and five compatible edges, then a single cost digit.
+    assert sizes == [10, 11]
 
 
 @pytest.mark.parametrize("status", ["failed", "resource-limit", "cancelled"])
-def test_joint_assignment_failure_is_atomic(monkeypatch, status):
+@pytest.mark.parametrize("stage", [1, 2])
+def test_joint_assignment_failure_is_atomic(monkeypatch, status, stage):
     """A failed or interrupted solver must not publish the preliminary groups."""
     from concurrent.futures import CancelledError
     from gpu_accelerated_face_detection import _association
 
     solve = _association.milp
-    called = False
+    called = 0
 
     def interrupt(*args, **kwargs):
         nonlocal called
-        called = True
+        called += 1
+        if called != stage:
+            return solve(*args, **kwargs)
         if status == "resource-limit":
             raise MemoryError
         result = solve(*args, **kwargs)
@@ -579,12 +727,35 @@ def test_joint_assignment_failure_is_atomic(monkeypatch, status):
         return result
 
     def check():
-        if called and status == "cancelled":
+        if called == stage and status == "cancelled":
             raise CancelledError
 
     monkeypatch.setattr(_association, "milp", interrupt)
     result, encoder = three_pass([shifted(1052), shifted(1062)], [shifted(23), shifted(38)], True, check)
-    assert called and result.status == status and not hasattr(result, "observations")
+    assert called == stage and result.status == status and not hasattr(result, "observations")
+    assert not encoder.aligned
+
+
+@pytest.mark.parametrize("change", [.25, 1.])
+def test_joint_assignment_rejects_invalid_cost_witness(monkeypatch, change):
+    """Even a nominally successful solver must satisfy the exact digit equation."""
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.milp
+    calls = 0
+
+    def corrupt(costs, **kwargs):
+        nonlocal calls
+        result = solve(costs, **kwargs)
+        calls += 1
+        if calls == 2:
+            result.x[-1] += change
+            result.fun += change
+        return result
+
+    monkeypatch.setattr(_association, "milp", corrupt)
+    result, encoder = three_pass([shifted(1052), shifted(1062)], [shifted(23), shifted(38)], True)
+    assert calls == 2 and result.status == "failed" and not hasattr(result, "observations")
     assert not encoder.aligned
 
 
