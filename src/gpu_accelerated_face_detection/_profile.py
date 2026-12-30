@@ -3,7 +3,7 @@
 import math
 import re
 
-from .analysis import Description, Policy, Space
+from .analysis import Description, Policy, ReferenceSettings, Space
 
 
 def _identifier(value: object) -> bool:
@@ -33,7 +33,10 @@ def _validate_profile(description: Description) -> dict[str, int]:
         type(description) is not Description
         or type(description.contract) is not str or description.contract != "face-compute/1"
         or type(description.operations) is not tuple
-        or not all(map(_identifier, description.operations)) or description.operations != ("analyze",)
+        or not all(map(_identifier, description.operations))
+        or description.operations != (
+            ("analyze", "reembed") if description.reference is not None else ("analyze",)
+        )
         or type(description.providers) is not tuple
         or not description.providers
         or not all(map(_identifier, description.providers))
@@ -60,6 +63,22 @@ def _validate_profile(description: Description) -> dict[str, int]:
         ):
             raise ValueError
         dimensions[space.id] = space.dimension
+
+    settings = description.reference
+    if settings is not None and (
+        type(settings) is not ReferenceSettings or len(dimensions) != 1
+        or type(settings.tiles) is not bool or type(settings.weighted) is not bool
+        or (settings.tiles and (
+            not _finite(settings.minimum_iou) or not 0 < settings.minimum_iou <= 1
+            or not _finite(settings.point_tolerance) or not 0 <= settings.point_tolerance < 1
+        ))
+        or (not settings.tiles and (
+            settings.minimum_iou is not None or settings.point_tolerance is not None or settings.weighted
+        ))
+        or type(settings.long_edge) is not int or not 1 <= settings.long_edge <= 1600
+        or type(settings.geometry) is not str or settings.geometry != "upright-five-v1"
+    ):
+        raise ValueError
 
     policy = description.policy
     if type(policy) is not Policy or not _identifier(policy.id):

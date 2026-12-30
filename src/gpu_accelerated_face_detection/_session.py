@@ -8,13 +8,17 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from types import MappingProxyType
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 
 from ._profile import _finite, _identifier, _validate_profile
 from .analysis import (
     UNIT_NORM_TOLERANCE, Analysis, AnalysisFailure, AnalyzeRequest, Description,
-    FailureStage, FailureStatus, MissingReason, Observation, Pair, QualityTier,
+    FailureStage, FailureStatus, Geometry, MissingReason, Observation, Pair, QualityCues,
+    QualityTier, Reembedding, ReembedRequest,
 )
+
+if TYPE_CHECKING:
+    from ._reference import Reference
 
 
 # Preserve rows until validation so repeated keys cannot silently overwrite a face.
@@ -63,17 +67,14 @@ def _unit_vector(payload: bytes, dimension: int) -> bool:
     return abs(norm - 1.0) <= UNIT_NORM_TOLERANCE
 
 
-def _observation(
-    face: Observation, width: int, height: int, dimensions: dict[str, int],
-) -> Observation:
-    """Validate one detection and detach its mappings from adapter scratch."""
-    if type(face) is not Observation or type(face.box) is not tuple:
+def _validate_geometry(face: Observation | Geometry, width: int, height: int) -> None:
+    """Reject malformed upright geometry in either direction at the session boundary."""
+    if type(face.box) is not tuple:
         raise ValueError
     left, top, right, bottom = face.box
     if not (
         all(map(_finite, face.box)) and 0 <= left < right <= width
-        and 0 <= top < bottom <= height and _finite(face.score)
-        and type(face.tier) is str and face.tier in get_args(QualityTier)
+        and 0 <= top < bottom <= height
     ):
         raise ValueError
     if face.landmarks is not None:
@@ -89,6 +90,73 @@ def _observation(
         if left_eye[0] > right_eye[0] or left_mouth[0] > right_mouth[0]:
             raise ValueError
 
+
+def _stored(
+    request: ReembedRequest, dimensions: dict[str, int], check: Callable[[], None],
+) -> dict[str, Geometry]:
+    """Snapshot unique IDs before inference. Reject malformed or unknown spaces."""
+    if (
+        type(request.spaces) is not tuple or len(request.spaces) != 1
+        or not _identifier(request.spaces[0]) or request.spaces[0] not in dimensions
+        or not isinstance(request.geometry, Mapping)
+    ):
+        raise ValueError
+    result = {}
+    for key in request.geometry:
+        check()
+        if not _identifier(key) or key in result:
+            raise ValueError
+        face = request.geometry[key]
+        if (
+            type(face) is not Geometry
+            or not all(map(_identifier, (face.revision, face.detector, face.preprocessing)))
+            or any(type(n) is not int or n <= 0 for n in (face.width, face.height))
+        ):
+            raise ValueError
+        _validate_geometry(face, face.width, face.height)
+        result[key] = face
+    return result
+
+
+def _reembed(
+    reference: Reference, request: ReembedRequest, pixels: memoryview,
+    stored: dict[str, Geometry], dimensions: dict[str, int], bindings: dict[str, str],
+) -> Reembedding:
+    """Keep the caller's key across each synchronous computation and validate before publication."""
+    image = reference.frame(request.width, request.height, pixels)
+    space, = request.spaces
+    vectors, missing = {}, {}
+    for key, geometry in stored.items():
+        value = reference.reembed(image, geometry)
+        if type(value) is bytes and _unit_vector(value, dimensions[space]):
+            vectors[key] = MappingProxyType({space: value})
+        elif type(value) is str and value in get_args(MissingReason):
+            missing[key] = MappingProxyType({space: value})
+        else:
+            raise ValueError
+    reference.check()
+    return Reembedding(**bindings, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
+
+
+def _observation(
+    face: Observation, width: int, height: int, dimensions: dict[str, int],
+) -> Observation:
+    """Validate one detection and detach its mappings from adapter scratch."""
+    if (
+        type(face) is not Observation or not _finite(face.score)
+        or type(face.tier) is not str or face.tier not in get_args(QualityTier)
+    ):
+        raise ValueError
+    _validate_geometry(face, width, height)
+    cues = face.cues
+    if cues is not None and (
+        type(cues) is not QualityCues or face.landmarks is None
+        or not all(map(_finite, (cues.eye_distance, cues.roll_degrees,
+                                cues.mean_luma, cues.laplacian_variance)))
+        or cues.eye_distance <= 0 or not -90 <= cues.roll_degrees <= 90
+        or not 0 <= cues.mean_luma <= 255 or cues.laplacian_variance < 0
+    ):
+        raise ValueError
     vectors = _snapshot(face.vectors, dimensions)
     missing = _snapshot(face.missing, dimensions)
     if vectors.keys() & missing.keys() or vectors.keys() | missing.keys() != dimensions.keys():
@@ -102,12 +170,15 @@ def _observation(
 
 def _observations(
     rows: _Rows, pairs: tuple[Pair, ...], width: int, height: int, dimensions: dict[str, int],
+    check: Callable[[], None] | None = None,
 ) -> MappingProxyType[str, Observation]:
     """Reject the entire batch on a bad row, duplicate key or ambiguous hint."""
     if type(rows) is not tuple or type(pairs) is not tuple:
         raise ValueError
     observations = {}
     for row in rows:
+        if check is not None:
+            check()
         if type(row) is not tuple:
             raise ValueError
         key, face = row
@@ -165,6 +236,7 @@ class _Session:
         any fallback before returning a synchronous callable.
         """
         self._compute: _Compute | None = None
+        self._reference: Reference | None = None
         self._disabled: tuple[FailureStage, FailureStatus, str] = (
             "preflight", "unavailable", "runtime-unavailable",
         )
@@ -204,6 +276,13 @@ class _Session:
             compute = load(MappingProxyType(snapshot))
             if not callable(compute):
                 raise ValueError
+            if description.reference is not None:
+                # Keep the optional numerical stack outside default discovery.
+                from ._reference import Reference
+
+                if type(compute) is not Reference or compute.profile is not description:
+                    raise ValueError
+                self._reference = compute
         except (Exception, AsyncCancelledError) as error:
             self._disabled = (stage, *_failure(error, stage))
             return
@@ -216,10 +295,19 @@ class _Session:
 
     def analyze(self, request: AnalyzeRequest) -> Analysis | AnalysisFailure:
         """Check request bindings and publish only complete local results."""
+        return self._run(request, AnalyzeRequest)
+
+    def reembed(self, request: ReembedRequest) -> Reembedding | AnalysisFailure:
+        """Bind each vector directly to its caller's ID in a single atomic call."""
+        return self._run(request, ReembedRequest)
+
+    def _run(self, request, expected):
+        """Share operation admission, pixel lifetime and bounded failure reporting."""
         bindings = dict(token="", profile="", photo="")
+        operation = "reembed" if expected is ReembedRequest else "analyze"
         stage: FailureStage = "binding"
         try:
-            if type(request) is AnalyzeRequest:
+            if type(request) is expected:
                 for name in bindings:
                     value = getattr(request, name)
                     if type(value) is str:
@@ -228,18 +316,29 @@ class _Session:
                 self._description.profile is not None and request.profile != self._description.profile
             ):
                 return AnalysisFailure(
-                    **bindings, stage=stage, status="invalid-input", reason="request-binding",
+                    **bindings, operation=operation, stage=stage, status="invalid-input", reason="request-binding",
                 )
             stage = "rgb"
             pixels = _pixels(request)
             if pixels is None:
                 return AnalysisFailure(
-                    **bindings, stage=stage, status="invalid-input", reason="rgb-layout",
+                    **bindings, operation=operation, stage=stage, status="invalid-input", reason="rgb-layout",
                 )
             with pixels:
-                if self._compute is None:
+                if self._compute is None or (expected is ReembedRequest and self._reference is None):
                     stage, status, reason = self._disabled
-                    return AnalysisFailure(**bindings, stage=stage, status=status, reason=reason)
+                    return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)
+                if expected is ReembedRequest:
+                    stage = "binding"
+                    try:
+                        stored = _stored(request, self._dimensions, self._reference.check)
+                    except (ValueError, TypeError, KeyError, OverflowError):
+                        return AnalysisFailure(
+                            **bindings, operation=operation, stage=stage,
+                            status="invalid-input", reason="stored-geometry-or-space",
+                        )
+                    stage = "analysis"
+                    return _reembed(self._reference, request, pixels, stored, self._dimensions, bindings)
                 stage = "analysis"
                 batch = self._compute(request.width, request.height, pixels)
             stage = "result"
@@ -248,8 +347,9 @@ class _Session:
             rows, pairs = batch
             observations = _observations(
                 rows, pairs, request.width, request.height, self._dimensions,
+                self._reference.check if self._reference is not None else None,
             )
             return Analysis(**bindings, observations=observations, pairs=pairs)
         except (Exception, AsyncCancelledError) as error:
             status, reason = _failure(error, stage)
-            return AnalysisFailure(**bindings, stage=stage, status=status, reason=reason)
+            return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)

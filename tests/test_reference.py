@@ -1,0 +1,344 @@
+"""Exercise the private OpenCV reference through G1 with model-free doubles."""
+
+from dataclasses import replace
+import struct
+
+import numpy as np
+import pytest
+
+from gpu_accelerated_face_detection import analysis, open_session
+from gpu_accelerated_face_detection._session import _Session
+from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Description, Policy, Space
+
+
+ASSETS = {"fixture": b"abc"}
+REQUEST = AnalyzeRequest(
+    token="first", profile="reference-test", photo="B", width=120, height=112,
+    rgb=b"\xff\0\0" + bytes(3 * (120 * 112 - 2)) + b"\0\0\xff",
+)
+FACE = [10, 5, 90, 100, 30, 40, 70, 40, 50, 60, 35, 80, 65, 80, .875]
+
+
+class Detector:
+    """Supply scripted YuNet rows and capture input dimensions and corners."""
+
+    def __init__(self, *outputs):
+        self.outputs = iter(outputs)
+        self.calls = []
+
+    def setInputSize(self, size):
+        self.size = size
+
+    def detect(self, image):
+        assert self.size == image.shape[1::-1]
+        self.calls.append((self.size, image[0, 0].tolist(), image[-1, -1].tolist()))
+        rows = next(self.outputs)
+        return 1, np.array(rows, np.float32) if rows else None
+
+
+class Encoder:
+    """Stand in for the unavailable SFace object, retaining only probe values."""
+
+    def __init__(self, *outputs):
+        self.outputs = iter(outputs)
+        self.aligned = []
+        self.edges = []
+
+    def alignCrop(self, image, face):
+        assert face.dtype == np.float32 and face.shape == (1, 15)
+        self.aligned.append((image.shape, face[0].tolist()))
+        return image[:112, :112].copy()
+
+    def feature(self, crop):
+        self.edges.append((crop[0, 0].tolist(), crop[0, -1].tolist()))
+        return np.array([next(self.outputs)], np.float32)
+
+
+def session(detector, encoder, check=lambda: None, **settings):
+    """Use only the approved synthetic asset bytes and a single two-axis space."""
+    from gpu_accelerated_face_detection._reference import Reference
+    profile = Description(
+        profile=REQUEST.profile, detector="fixture", preprocessing="fixture-bgr",
+        weights=(("fixture", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),),
+        spaces=(Space(id="xy", dimension=2),),
+        policy=Policy(id="test", weights=(("xy", 1.0),), thresholds=()),
+        providers=("fixture",), operations=("analyze", "reembed"),
+        reference=analysis.ReferenceSettings(**settings),
+    )
+    return _Session(profile, assets=ASSETS, load=lambda _: Reference(profile, detector, encoder, check))
+
+
+def test_upright_pixels_and_flip_normalization():
+    """Catch double orientation, wrong channel order and averaging raw magnitudes."""
+    detector = Detector([FACE])
+    encoder = Encoder([3, 0], [0, 4])
+    result = session(detector, encoder).analyze(REQUEST)
+    assert result.status == "ok", result
+    assert detector.calls == [((120, 112), [0, 0, 255], [255, 0, 0])]
+    assert encoder.aligned == [((112, 120, 3), FACE)]
+    assert encoder.edges == [([0, 0, 255], [0, 0, 0]), ([0, 0, 0], [0, 0, 255])]
+    face, = result.observations.values()
+    assert face.box == (10, 5, 100, 105)
+    assert face.landmarks == ((30, 40), (70, 40), (50, 60), (35, 80), (65, 80))
+    assert struct.unpack("<2f", face.vectors["xy"]) == pytest.approx((.70710678, .70710678))
+
+
+@pytest.mark.parametrize("point", [float("nan"), -1, 180, 85, 70])
+def test_bad_eye_keeps_box_without_alignment(point):
+    """Missing, outside, reversed and coincident eyes cannot reach native code."""
+    bad = FACE.copy()
+    bad[4] = point
+    encoder = Encoder()
+    result = session(Detector([bad]), encoder).analyze(REQUEST)
+    face, = result.observations.values()
+    assert face.landmarks is None and face.box == (10, 5, 100, 105)
+    assert face.missing == {"xy": "missing-landmarks"} and not encoder.aligned
+
+
+@pytest.mark.parametrize("other", [[-1, 0], [1], [float("inf"), 1], [0, float("nan")], [0, 0]])
+def test_invalid_embedding_retains_detection(other):
+    """An illegal flip or zero sum must never become a valid vector."""
+    face, = session(Detector([FACE]), Encoder([1, 0], other)).analyze(REQUEST).observations.values()
+    assert not face.vectors and face.missing == {"xy": "invalid-vector"}
+
+
+def test_quality_measurements_are_separate_from_confidence():
+    """A high-scoring flat, dark crop gives no evidence of sharpness."""
+    result = session(Detector([FACE]), Encoder([1, 2], [1, 2])).analyze(
+        replace(REQUEST, rgb=bytes(len(REQUEST.rgb))))
+    face, = result.observations.values()
+    assert face.tier == "uncertain" and face.score == .875
+    assert face.cues.eye_distance == 40 and face.cues.roll_degrees == 0
+    assert face.cues.laplacian_variance == face.cues.mean_luma == 0
+
+
+def panorama(width):
+    """Native columns encode their x coordinate in two RGB channels."""
+    image = np.zeros((1280, width, 3), np.uint8)
+    image[:, :, 0] = np.arange(width) // 256
+    image[:, :, 1] = np.arange(width) % 256
+    return replace(REQUEST, rgb=image.tobytes(), width=width, height=1280)
+
+
+def shifted(x, score=.875):
+    """A 100-square face at y=10 with five interior points."""
+    return [x, 10, 100, 100, x+20, 40, x+80, 40, x+50, 60, x+30, 90, x+70, 90, score]
+
+
+@pytest.mark.parametrize("width,origins", [(2304, [0, 1024]), (4032, [0, 1024, 2048, 2752])])
+def test_seam_and_adjacent_reflections(width, origins):
+    """C1. Two reflections across the seam and a bystander at the far border."""
+    tiles = [[shifted(1050)], [shifted(26), shifted(126)]]
+    tiles.extend([] for _ in origins[2:])
+    tiles[-1].append(shifted(1180))
+    detector = Detector([], *tiles)
+    encoder = Encoder(*([[1, 0]] * 6))
+    result = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.08).analyze(panorama(width))
+    assert result.status == "ok", result
+    assert detector.calls[0][0][0] == 1600
+    assert [r*256 + g for _, (_, g, r), _ in detector.calls[1:]] == origins
+    assert sorted(face.box for face in result.observations.values()) == [
+        (1050, 10, 1150, 110), (1150, 10, 1250, 110), (width-100, 10, width, 110),
+    ]
+    assert len(encoder.aligned) == 3
+
+
+@pytest.mark.parametrize("weighted,left", [(False, 1050), (True, 1051)])
+def test_comparison_fuses_boxes_and_corresponding_landmarks(weighted, left):
+    """A 3:1 ratio moves each point one pixel in the weighted candidate."""
+    detector = Detector([], [shifted(1050, .75)], [shifted(30, .25)])
+    encoder = Encoder([1, 0], [1, 0])
+    result = session(detector, encoder, tiles=True, minimum_iou=.7,
+                     point_tolerance=.08, weighted=weighted).analyze(panorama(2304))
+    face, = result.observations.values()
+    assert face.box == (left, 10, left+100, 110)
+    assert face.landmarks[0] == (left+20, 40)
+    assert encoder.aligned[0][1][4] == left+20
+
+
+def test_smaller_global_scales_both_axes_and_aligns_on_original():
+    """The rounded detector height is 56. Its inverse differs from x."""
+    request = replace(REQUEST, width=240, height=113, rgb=bytes(240*113*3))
+    detector = Detector([[5, 0, 45, 56, 15, 14, 35, 14, 25, 28, 17, 42, 33, 42, .5]])
+    encoder = Encoder([1, 0], [1, 0])
+    result = session(detector, encoder, long_edge=120).analyze(request)
+    face, = result.observations.values()
+    assert detector.calls[0][0] == (120, 56)
+    assert face.box == (10, 0, 100, 113)
+    assert face.landmarks[0] == (30, 28.25)
+    assert encoder.aligned[0][0] == (113, 240, 3)
+
+
+def test_detector_failure_cannot_be_a_negative():
+    """A zero return is not the successful (1, None) empty result."""
+    class Failed(Detector):
+        def detect(self, image):
+            return 0, None
+
+    assert session(Failed(), Encoder()).analyze(REQUEST).status == "failed"
+    result = session(Detector([]), Encoder()).analyze(REQUEST)
+    assert result.status == "ok" and not result.observations
+
+
+def test_cancel_after_original_then_restart():
+    """No flipped inference or partial result after cancellation."""
+    from concurrent.futures import CancelledError
+
+    encoder = Encoder([3, 0])
+
+    def check():
+        if encoder.edges:
+            raise CancelledError
+
+    interrupted = session(Detector([FACE]), encoder, check=check).analyze(REQUEST)
+    assert interrupted.status == "cancelled" and not hasattr(interrupted, "observations")
+    assert len(encoder.edges) == 1
+    clean = session(Detector([FACE], [FACE]), Encoder(*([[3, 0], [0, 4]] * 2)))
+    retry = clean.analyze(REQUEST)
+    assert retry.status == "ok"
+    assert clean.analyze(replace(REQUEST, token="new")) == replace(retry, token="new")
+
+
+
+def reembed_request():
+    """Stored geometry from the same verified pixels under the old encoder."""
+    fields = dict(detector="fixture", preprocessing="fixture-bgr", revision="upright-five-v1",
+                  width=120, height=112)
+    first = analysis.Geometry(**fields, box=(10, 5, 100, 105),
+                              landmarks=((30, 40), (70, 40), (50, 60), (35, 80), (65, 80)))
+    second = replace(first, box=(20, 5, 110, 105),
+                     landmarks=((40, 40), (80, 40), (60, 60), (45, 80), (75, 80)))
+    return analysis.ReembedRequest(
+        token="again", profile=REQUEST.profile, photo="B", width=120, height=112,
+        rgb=REQUEST.rgb, geometry={"second": second, "first": first}, spaces=("xy",),
+    )
+
+
+def test_reembed_unconfigured():
+    """The operation exists even when no provider is active."""
+    assert hasattr(open_session(), "reembed")
+    result = open_session().reembed(reembed_request())
+    assert result.status == "unavailable" and result.operation == "reembed"
+
+
+def test_reembed_binds_by_id_and_never_redetects():
+    """Depend on landmark location rather than an encoder call counter."""
+    class PositionEncoder(Encoder):
+        def feature(self, crop):
+            return np.array([[1, 0] if self.aligned[-1][1][4] == 30 else [0, 1]], np.float32)
+
+    request = reembed_request()
+    encoder = PositionEncoder()
+    active = session(Detector(), encoder)
+    for geometry in (request.geometry, dict(reversed(request.geometry.items()))):
+        result = active.reembed(replace(request, geometry=geometry))
+        assert result.status == "ok" and result.operation == "reembed"
+        assert (result.token, result.profile, result.photo) == ("again", REQUEST.profile, "B")
+        assert result.vectors == {"first": {"xy": struct.pack("<ff", 1, 0)},
+                                  "second": {"xy": struct.pack("<ff", 0, 1)}}
+        with pytest.raises(TypeError):
+            result.vectors["first"]["xy"] = b""
+    assert len(encoder.aligned) == 4
+
+
+@pytest.mark.parametrize("change", [
+    {"detector": "old"}, {"revision": "new"}, {"width": 121},
+    {"preprocessing": "rotated"}, {"landmarks": None}, {"box": (100, 5, 110, 105)},
+])
+def test_incompatible_geometry_requires_analysis(change):
+    """Keep good IDs, but never embed a crop using stale geometry."""
+    request = reembed_request()
+    request.geometry["first"] = replace(request.geometry["first"], **change)
+    encoder = Encoder([1, 0], [1, 0])
+    result = session(Detector(), encoder).reembed(request)
+    assert result.status == "ok"
+    assert result.missing["first"] == {"xy": "incompatible-geometry"}
+    assert result.vectors["second"] == {"xy": struct.pack("<ff", 1, 0)}
+    assert len(encoder.aligned) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"spaces": ()}, {"spaces": ("other",)}, {"spaces": ("xy", "xy")},
+    {"geometry": {"unknown": "wrong"}}, {"profile": "other"}, {"rgb": b"short"},
+])
+def test_reembed_rejects_bad_requests_before_inference(changes):
+    """A malformed request has no successful prefix."""
+    encoder = Encoder()
+    result = session(Detector(), encoder).reembed(replace(reembed_request(), **changes))
+    assert result.operation == "reembed" and result.status == "invalid-input"
+    assert not encoder.aligned and not hasattr(result, "vectors")
+
+
+def test_unusable_crop_preserves_detection_without_inference():
+    """An empty alignment cannot erase a valid box."""
+    class Empty(Encoder):
+        def alignCrop(self, image, face):
+            return None
+
+    encoder = Empty()
+    result = session(Detector([FACE]), encoder).analyze(REQUEST)
+    assert result.status == "ok" and not encoder.edges
+    face, = result.observations.values()
+    assert face.missing == {"xy": "unaligned"} and face.box == (10, 5, 100, 105)
+
+
+def test_failed_original_never_needs_flip():
+    """Do not spend a second inference on an already failed branch."""
+    encoder = Encoder([0, 0])
+    result = session(Detector([FACE]), encoder).analyze(REQUEST)
+    assert result.status == "ok" and len(encoder.edges) == 1
+    face, = result.observations.values()
+    assert face.missing == {"xy": "invalid-vector"}
+
+
+def test_reembed_cancellation_during_validation():
+    """A cancellation probe must interrupt even a large geometry submission."""
+    from concurrent.futures import CancelledError
+
+    class Recording(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+
+    request = reembed_request()
+    records = Recording(request.geometry)
+
+    def check():
+        if records.reads:
+            raise CancelledError
+
+    active = session(Detector(), Encoder(), check=check)
+    result = active.reembed(replace(request, geometry=records))
+    assert result.status == "cancelled" and records.reads == 1
+    assert not hasattr(result, "vectors")
+
+
+@pytest.mark.parametrize("changes", [
+    {"long_edge": True}, {"long_edge": 1601}, {"tiles": True},
+    {"weighted": True}, {"tiles": True, "minimum_iou": .5, "point_tolerance": float("nan")},
+])
+def test_comparison_requires_explicit_consistent_settings(changes):
+    """No implicit thresholds, fallback profile or tile comparison."""
+    with pytest.raises(ValueError, match="invalid profile"):
+        session(Detector(), Encoder(), **changes)
+
+
+@pytest.mark.parametrize("bad", [
+    [float("nan"), *FACE[1:]], [0, 0, -1, *FACE[3:]], FACE[:-1], [*FACE[:-1], float("inf")],
+])
+def test_malformed_detector_batch_is_atomic(bad):
+    """A later corrupt detector row must invalidate earlier work."""
+    result = session(Detector([FACE, bad]), Encoder([1, 0], [1, 0])).analyze(REQUEST)
+    assert result.status == "failed" and not hasattr(result, "observations")
+
+
+def test_overlapping_boxes_with_incompatible_landmarks_survive():
+    """IoU alone cannot suppress a neighbouring face."""
+    other = shifted(26)
+    other[4] += 12
+    detector = Detector([], [shifted(1050)], [other])
+    result = session(detector, Encoder(*([[1, 0]] * 4)), tiles=True,
+                     minimum_iou=.7, point_tolerance=.08).analyze(panorama(2304))
+    assert sorted(face.landmarks[0][0] for face in result.observations.values()) == [1070, 1082]

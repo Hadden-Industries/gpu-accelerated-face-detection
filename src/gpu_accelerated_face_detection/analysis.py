@@ -40,6 +40,27 @@ class Policy:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ReferenceSettings:
+    """Fixed OpenCV reference preprocessing for one comparison profile.
+
+    Downsample only, preserving aspect ratio with area interpolation. Feed
+    BGR8 [0,255] to YuNet and SFace. Use alignCrop's five upright pixel
+    landmarks in Observation order, 112-square template and linear warp.
+    SFace takes no normalized keypoints. Flip only the aligned image.
+    Native 1280 tiles at 1024 stride require explicit association limits
+    (IoU and point displacement as a fraction of the smaller short side).
+    Weighted comparison uses model scores, with no calibration implied.
+    """
+
+    long_edge: int = 1600
+    tiles: bool = False
+    minimum_iou: float | None = None
+    point_tolerance: float | None = None
+    weighted: bool = False
+    geometry: Literal["upright-five-v1"] = field(default="upright-five-v1", init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Description:
     """Immutable discovery record. An unconfigured build has no profile or policy.
 
@@ -55,6 +76,7 @@ class Description:
     policy: Policy | None
     providers: tuple[str, ...]
     operations: tuple[str, ...]
+    reference: ReferenceSettings | None = None
     contract: Literal["face-compute/1"] = field(default="face-compute/1", init=False)
 
 
@@ -71,6 +93,47 @@ class AnalyzeRequest:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class Geometry:
+    """Stored upright evidence and its original detector and frame binding.
+
+    Copy revision from the producing profile's reference.geometry. The host
+    verifies the original content and associates each record with its ID.
+    """
+
+    detector: str
+    preprocessing: str
+    revision: str
+    width: int
+    height: int
+    box: tuple[float, float, float, float]
+    landmarks: tuple[tuple[float, float], ...] | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReembedRequest(AnalyzeRequest):
+    """Borrow the same verified pixels and stable ID mapping for one call."""
+
+    geometry: Mapping[str, Geometry] = field(repr=False)
+    spaces: tuple[str, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Reembedding:
+    """One vector or missing reason per ID and requested space.
+
+    Incompatible geometry requires fresh analysis before retrying that ID.
+    """
+
+    token: str = field(repr=False)
+    profile: str = field(repr=False)
+    photo: str = field(repr=False)
+    vectors: Mapping[str, Mapping[str, bytes]] = field(repr=False)
+    missing: Mapping[str, Mapping[str, MissingReason]] = field(repr=False)
+    status: Literal["ok"] = field(default="ok", init=False)
+    operation: Literal["reembed"] = field(default="reembed", init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AnalysisFailure:
     """Report where the operation stopped separately from its recovery category.
 
@@ -83,7 +146,21 @@ class AnalysisFailure:
     status: FailureStatus
     stage: FailureStage
     reason: str
-    operation: Literal["analyze"] = field(default="analyze", init=False)
+    operation: Literal["analyze", "reembed"] = "analyze"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QualityCues:
+    """Native eye separation in pixels and clockwise eye-line roll in degrees.
+
+    Luma (0..255) and Laplacian variance describe the aligned grayscale
+    crop. Face size is available from the box. Occlusion remains unknown.
+    """
+
+    eye_distance: float
+    roll_degrees: float
+    mean_luma: float
+    laplacian_variance: float
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -101,6 +178,7 @@ class Observation:
     vectors: Mapping[str, bytes] = field(repr=False)
     missing: Mapping[str, MissingReason]
     landmarks: tuple[tuple[float, float], ...] | None = field(default=None, repr=False)
+    cues: QualityCues | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,4 +212,8 @@ class Session(Protocol):
 
     def analyze(self, request: AnalyzeRequest) -> Analysis | AnalysisFailure:
         """Return one complete analysis or a bounded failure."""
+        ...
+
+    def reembed(self, request: ReembedRequest) -> Reembedding | AnalysisFailure:
+        """Return ID-keyed evidence without redetecting, or a bounded failure."""
         ...
