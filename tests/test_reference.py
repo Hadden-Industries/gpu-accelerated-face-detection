@@ -113,6 +113,37 @@ def test_invalid_embedding_retains_detection(other):
 
 
 @pytest.mark.parametrize("operation", ["analyze", "reembed"])
+@pytest.mark.parametrize("bits", [0x7f800001, 0x7fc00000], ids=["signaling", "quiet"])
+@pytest.mark.parametrize("flipped", [False, True])
+def test_nonfinite_view_preserves_sibling(operation, bits, flipped):
+    """Reject either NaN payload locally even when widening it would raise."""
+    class ViewEncoder(Encoder):
+        def feature(self, crop):
+            mirrored = crop[0, -1, 2] == 255
+            if self.aligned[-1][1][0] == 10 and mirrored == flipped:
+                return np.array([[bits, 0]], np.uint32).view(np.float32)
+            return np.array([[0, 1]], np.float32)
+
+    active = session(Detector([FACE, shifted(20)]), ViewEncoder())
+    valid = {"xy": struct.pack("<ff", 0, 1)}
+    missing = {"xy": "invalid-vector"}
+    with np.errstate(all="raise"):
+        strict = np.geterr()
+        if operation == "analyze":
+            result = active.analyze(REQUEST)
+            assert result.status == "ok", result
+            bad, good = result.observations.values()
+            assert bad.box[0] == 10 and bad.missing == missing and not bad.vectors
+            assert good.box[0] == 20 and good.vectors == valid
+        else:
+            result = active.reembed(reembed_request())
+            assert result.status == "ok", result
+            assert result.missing == {"first": missing}
+            assert result.vectors == {"second": valid}
+        assert np.geterr() == strict
+
+
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
 @pytest.mark.parametrize("small,rounded", [(2**-60, 0.), (3 * 2**-51, 2**-149)])
 def test_embedding_rounds_tiny_components(operation, small, rounded):
     """Round to zero or the least FP32 subnormal even under strict caller settings."""
@@ -1020,6 +1051,63 @@ def test_tiled_single_source_skips_graph(monkeypatch):
     mixed = tiled([shifted(1050)], [shifted(26)])
     assert len(mixed.observations) == 1
     assert sweeps == [2] and comparisons == 1
+
+
+@pytest.mark.parametrize("overlap,complete", [(False, False), (True, False), (True, True)])
+def test_mixed_tile_sweeps_only_cross_pass_candidates(monkeypatch, overlap, complete):
+    """A second pass adds only its own overlaps, even across a dense first pass."""
+    from gpu_accelerated_face_detection import _association
+
+    compatible = _association._compatible
+    same = cross = 0
+
+    def compare(a, b, *limits):
+        nonlocal same, cross
+        if a.source == b.source:
+            same += 1
+        else:
+            cross += 1
+        return compatible(a, b, *limits)
+
+    monkeypatch.setattr(_association, "_compatible", compare)
+    base = shifted(1050) if overlap else FACE
+    points = base[4:-1] if complete else [math.nan] * 10
+    rows = [[*base[:4], *points, i/1024] for i in range(1000)]
+    result = tiled(rows, [shifted(26 if overlap else 300, 1.)])
+    assert result.status == "ok", result
+    observations = list(result.observations.values())
+    if overlap:
+        assert [face.score for face in observations] == [1.] + [i/1024 for i in reversed(range(999))]
+        assert observations[0].landmarks is not None
+    else:
+        assert [face.box[0] for face in observations] == [10] * 1000 + [1324]
+    assert (same, cross) == (0, 1000 if overlap else 0)
+
+
+def test_cancel_during_cross_pass_sweep(monkeypatch):
+    """Honor cancellation between live peers before any crop is encoded."""
+    from concurrent.futures import CancelledError
+    from gpu_accelerated_face_detection import _association
+
+    compatible = _association._compatible
+    compared = 0
+
+    def compare(*args):
+        nonlocal compared
+        compared += 1
+        return compatible(*args)
+
+    def check():
+        if compared:
+            raise CancelledError
+
+    monkeypatch.setattr(_association, "_compatible", compare)
+    detector = Detector([], [shifted(1050), shifted(1051)], [shifted(28)])
+    encoder = Encoder()
+    caller = session(detector, encoder, check, tiles=True, minimum_iou=.7, point_tolerance=.08)
+    result = caller.analyze(panorama(2304))
+    assert result.status == "cancelled" and not hasattr(result, "observations")
+    assert compared == 1 and not encoder.aligned
 
 
 def test_tiled_single_source_checks_between_proposals():

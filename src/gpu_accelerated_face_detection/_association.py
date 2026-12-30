@@ -1,9 +1,10 @@
 """Native window traversal and cross-pass association in upright coordinates."""
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from heapq import heappop, heappush
 from itertools import groupby
 import math
 
@@ -109,19 +110,35 @@ def _prior_matches(faces, settings, check):
             left, top = min(left, x0), min(top, y0)
             right, bottom = max(right, x1), max(bottom, y1)
         envelopes.append((left, top, right, bottom))
-    active = []
+    # Expire each envelope once. Ordered buckets let us skip an entire
+    # pass and iterate surviving peers in sweep order even after deletions.
+    expiry = []
+    active = OrderedDict()
     for index in sorted(range(len(faces)), key=lambda i: envelopes[i][0]):
         check()
-        left, top, _, bottom = envelopes[index]
-        active = [i for i in active if envelopes[i][2] > left]
-        for other in active:
+        left, top, right, bottom = envelopes[index]
+        while expiry and expiry[0][0] <= left:
             check()
-            if envelopes[other][3] <= top or bottom <= envelopes[other][1]:
+            _, expired = heappop(expiry)
+            source = faces[expired].source
+            del active[source][expired]
+            if not active[source]:
+                del active[source]
+        source = faces[index].source
+        for peer, bucket in active.items():
+            if peer == source:
                 continue
-            if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
-                earlier, later = sorted((index, other))
-                matches[later][earlier] = _distance(faces[index], faces[other])
-        active.append(index)
+            for other in bucket:
+                check()
+                if envelopes[other][3] <= top or bottom <= envelopes[other][1]:
+                    continue
+                if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
+                    earlier, later = sorted((index, other))
+                    matches[later][earlier] = _distance(faces[index], faces[other])
+        if source not in active:
+            active[source] = OrderedDict()
+        active[source][index] = None
+        heappush(expiry, (right, index))
     return matches
 
 

@@ -254,6 +254,9 @@ class Reference:
         self.check()
         if type(raw) is not np.ndarray or raw.shape != (1, self.space.dimension) or raw.dtype != np.float32:
             return None
+        # Widening a signaling NaN can raise before _unit sees the row.
+        if not np.isfinite(raw).all():
+            return None
         return _unit(raw[0].astype(np.float64))
 
     def _crop(self, image: np.ndarray, box, landmarks, score: float) -> np.ndarray | None:
