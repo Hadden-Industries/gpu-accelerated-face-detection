@@ -312,6 +312,17 @@ def test_sparse_assignment_failure_is_atomic(monkeypatch, status):
 @pytest.mark.parametrize("reverse_second", [False, True])
 def test_joint_tile_matches_preserve_both_depictions(weighted, iou, reverse_first, reverse_second):
     """Equal total box motion favours exact points. At .8 only one full pairing exists."""
+    class EyeEncoder:
+        """Carry the panorama's left-eye pixel through alignment and either flip."""
+
+        def alignCrop(self, image, face):
+            x, y = face[0, 4:6]
+            return np.full((112, 112, 3), image[int(y), int(x)], np.uint8)
+
+        def feature(self, crop):
+            _, g, r = crop[0, 0].tolist()
+            return np.array([{1070: [1, 0], 1076: [0, 1]}[256*r + g]], np.float32)
+
     first = [shifted(1050), shifted(1056)]
     second = [shifted(26), shifted(32)]
     for row in second:
@@ -320,9 +331,13 @@ def test_joint_tile_matches_preserve_both_depictions(weighted, iou, reverse_firs
         first.reverse()
     if reverse_second:
         second.reverse()
-    result = tiled(first, second, weighted=weighted, iou=iou)
-    assert [(face.box[0], face.landmarks[0]) for face in result.observations.values()] == [
-        (left + (3.5 if weighted else 0), (left+20, 40)) for left in (1050, 1056)
+    result = session(Detector([], first, second), EyeEncoder(), tiles=True, minimum_iou=iou,
+                     point_tolerance=.08, weighted=weighted).analyze(panorama(2304))
+    assert result.status == "ok", result
+    offset = 3.5 if weighted else 0
+    assert [(face.box, face.landmarks[0], face.vectors) for face in result.observations.values()] == [
+        ((1050+offset, 10, 1150+offset, 110), (1070, 40), {"xy": struct.pack("<ff", 1, 0)}),
+        ((1056+offset, 10, 1156+offset, 110), (1076, 40), {"xy": struct.pack("<ff", 0, 1)}),
     ]
 
 
@@ -350,6 +365,24 @@ def orient(row, vertical):
     if not vertical:
         return row
     return [v for i in range(0, 14, 2) for v in (row[i+1], row[i])] + [row[-1]]
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("offset,count", [
+    (2**-15, 1), (2**-14, 1), (np.nextafter(np.float32(2**-14), np.inf), 2),
+])
+def test_disjoint_tiny_boxes_can_share_a_rounding_cell(vertical, offset, count):
+    """1024 rounds from up to 2**-14 above it, well beyond this box's extent."""
+    def incomplete(x):
+        return orient([x, 10, 2**-16, 100, *([float("nan")] * 10), .875], vertical)
+
+    detector = Detector([], [incomplete(1024)], [incomplete(offset)])
+    w, h = (1280, 2304) if vertical else (2304, 1280)
+    result = session(detector, Encoder(), tiles=True, minimum_iou=.7, point_tolerance=.08).analyze(
+        replace(REQUEST, width=w, height=h, rgb=bytes(w*h*3)))
+    assert result.status == "ok", result
+    assert len(result.observations) == count
+    assert all(face.missing == {"xy": "missing-landmarks"} for face in result.observations.values())
 
 
 def scaled_faces(side, first, native=None, *, weighted=False, vertical=False, other=None):
@@ -585,16 +618,46 @@ def test_scaled_point_distance(vertical, weighted, y, equal_count):
             assert faces[0].landmarks[0][int(vertical)] == (130.4 if weighted else 134.8)
 
 
-def three_pass(first, second, weighted, check=lambda: None):
-    """Include a half-scale global face at upright x=1056."""
+def three_pass(first, second, weighted, check=lambda: None, *, offsets=(0,)):
+    """Include half-scale global faces offset from upright x=1056."""
     global_row = [528, 5, 50, 50, 537.75, 19.75, 567.75, 19.75, 552.75, 29.75,
                   542.75, 44.75, 562.75, 44.75, .875]
-    detector = Detector([global_row], first, second)
-    encoder = Encoder(*([[1, 0]] * (2 * (1 + len(first) + len(second)))))
+    rows = []
+    for dx in offsets:
+        row = global_row.copy()
+        for i in (0, 4, 6, 8, 10, 12):
+            row[i] += dx/2
+        rows.append(row)
+    detector = Detector(rows, first, second)
+    encoder = Encoder(*([[1, 0]] * (2 * (len(rows) + len(first) + len(second)))))
     result = session(detector, encoder, check=check, tiles=True, minimum_iou=.7, point_tolerance=.08,
                      weighted=weighted, long_edge=1152).analyze(panorama(2304))
     assert detector.calls[0][0] == (1152, 640)
     return result, encoder
+
+
+@pytest.mark.parametrize("n", [2, 4, 8])
+def test_incompatible_tiles_certify_global_group_count(monkeypatch, n):
+    """All 2n tile proposals need separate groups despite n shared global neighbours."""
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.milp
+    sizes = []
+
+    def record(costs, **kwargs):
+        sizes.append(kwargs["constraints"].A.shape)
+        return solve(costs, **kwargs)
+
+    offsets = [i/16 for i in range(n)]
+    monkeypatch.setattr(_association, "milp", record)
+    result, encoder = three_pass([shifted(1050+dx, .95) for dx in offsets],
+                                 [shifted(38+dx) for dx in reversed(offsets)], False, offsets=offsets)
+    assert result.status == "ok", result
+    assert sorted(face.box[0] for face in result.observations.values()) == [
+        left+dx for left in (1050, 1062) for dx in offsets
+    ]
+    assert len(encoder.aligned) == 2*n
+    assert sizes == []
 
 
 @pytest.mark.parametrize("last,expected", [(1056, [1054]), (1062, [1053, 1062])])
@@ -685,6 +748,38 @@ def test_joint_clique_against_exact_partitions(farther, near, far, centre):
     assert objective([actual[i] for i in range(len(faces))]) == expected
 
 
+@pytest.mark.parametrize("stage", ["count", "cost"])
+def test_joint_conflict_separates_every_common_anchor(monkeypatch, stage):
+    """The two incompatible peers must split even though both prefer anchor zero."""
+    from gpu_accelerated_face_detection import _association
+
+    faces = [_association.Detection((0, 0, 100, 100), None, .8, source) for source in (0, 0, 1, 2)]
+    matches = [{}, {}, {0: 0., 1: 513.}, {0: 0., 1: 256.}]
+    solve = _association.milp
+    objectives = []
+
+    def choose_count_tie(costs, **kwargs):
+        # Select a specific two-group relaxation optimum. Only in the cost
+        # case is it already a clique partition before minimising displacement.
+        if not objectives:
+            upper = kwargs["bounds"].ub.copy()
+            # Share anchor 1 or split. The cost objective will try to
+            # share anchor 0 unless the first cut already excludes it.
+            upper[3 if stage == "count" else 4] = 0
+            upper[6] = 0
+            kwargs["bounds"] = _association.Bounds(0, upper)
+        objectives.append((len(costs), sum(costs)))
+        return solve(costs, **kwargs)
+
+    monkeypatch.setattr(_association, "milp", choose_count_tie)
+    groups = _association._joint_groups(range(4), faces, matches, 3, lambda: None)
+    assert groups == {0: [0, 2], 1: [1, 3]}
+    # Eight assignments, four labels, one pair bit, two digits and a carry.
+    # The cost conflict must be resolved before fixing the high digit.
+    retry = (13, 4) if stage == "count" else (15, 1)
+    assert objectives == [(12, 4), retry, (16, 1), (16, 1)]
+
+
 def test_joint_solver_only_receives_the_unresolved_component(monkeypatch):
     """A second seam pair and an isolated bystander require no extra variables."""
     from gpu_accelerated_face_detection import _association
@@ -700,11 +795,11 @@ def test_joint_solver_only_receives_the_unresolved_component(monkeypatch):
     result, _ = three_pass([shifted(1052), shifted(1062), shifted(1160), shifted(200)],
                            [shifted(23), shifted(38), shifted(136)], True)
     assert sorted(face.box[0] for face in result.observations.values()) == [200, 1049.5, 1060, 1160]
-    # Five possible anchors and five compatible edges, then a single cost digit.
-    assert sizes == [10, 11]
+    # Five possible anchors, five compatible edges, five labels and one cost digit.
+    assert sizes == [15, 16]
 
 
-@pytest.mark.parametrize("status", ["failed", "resource-limit", "cancelled"])
+@pytest.mark.parametrize("status", ["failed", "resource-limit", "cancelled", "solver-limit", "overflow"])
 @pytest.mark.parametrize("stage", [1, 2])
 def test_joint_assignment_failure_is_atomic(monkeypatch, status, stage):
     """A failed or interrupted solver must not publish the preliminary groups."""
@@ -721,7 +816,12 @@ def test_joint_assignment_failure_is_atomic(monkeypatch, status, stage):
             return solve(*args, **kwargs)
         if status == "resource-limit":
             raise MemoryError
+        if status == "overflow":
+            raise OverflowError
         result = solve(*args, **kwargs)
+        if status == "solver-limit":
+            result.status = 1
+            result.success = False
         if status == "failed":
             result.success = False
         return result
@@ -732,7 +832,8 @@ def test_joint_assignment_failure_is_atomic(monkeypatch, status, stage):
 
     monkeypatch.setattr(_association, "milp", interrupt)
     result, encoder = three_pass([shifted(1052), shifted(1062)], [shifted(23), shifted(38)], True, check)
-    assert called == stage and result.status == status and not hasattr(result, "observations")
+    expected = "resource-limit" if status in ("solver-limit", "overflow") else status
+    assert called == stage and result.status == expected and not hasattr(result, "observations")
     assert not encoder.aligned
 
 

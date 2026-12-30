@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import combinations, groupby, product
+from itertools import groupby
 import math
 
 import networkx as nx
@@ -96,14 +96,25 @@ def _prior_matches(faces, settings, check):
     minimum_iou = Fraction(str(settings.minimum_iou))
     point_tolerance = Fraction(str(settings.point_tolerance))
     matches = [{} for _ in faces]
-    active = []
-    for index in sorted(range(len(faces)), key=lambda i: faces[i].box[0]):
+    # Either peer may lack points. Keep both the nominal box and its
+    # position cells searchable, even if a cell is wider than the box.
+    envelopes = []
+    for face in faces:
         check()
-        left, top, _, bottom = faces[index].box
-        active = [i for i in active if faces[i].box[2] > left]
+        left, top, right, bottom = face.box
+        if face.intervals:
+            (x0, x1), (y0, y1) = face.intervals[:2]
+            left, top = min(left, x0), min(top, y0)
+            right, bottom = max(right, x1), max(bottom, y1)
+        envelopes.append((left, top, right, bottom))
+    active = []
+    for index in sorted(range(len(faces)), key=lambda i: envelopes[i][0]):
+        check()
+        left, top, _, bottom = envelopes[index]
+        active = [i for i in active if envelopes[i][2] > left]
         for other in active:
             check()
-            if faces[other].box[3] <= top or bottom <= faces[other].box[1]:
+            if envelopes[other][3] <= top or bottom <= envelopes[other][1]:
                 continue
             if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
                 earlier, later = sorted((index, other))
@@ -244,7 +255,7 @@ def _joint_groups(indices, faces, matches, incumbent, check):
         pairs.append((member, member))
         for anchor in sorted(matches[member]):
             check()
-            candidates[anchor][faces[member].source].append((member, len(pairs)))
+            candidates[anchor][faces[member].source].append(len(pairs))
             distances[len(pairs)] = Fraction(matches[member][anchor])
             pairs.append((anchor, member))
         constraint(((j, 1) for j in range(diagonal[member], len(pairs))), 1, 1)
@@ -252,29 +263,45 @@ def _joint_groups(indices, faces, matches, incumbent, check):
     for anchor, sources in candidates.items():
         check()
         # Every represented pass needs an open anchor and has one slot.
-        for members in sources.values():
-            constraint([(diagonal[anchor], -1), *((j, 1) for _, j in members)], -math.inf, 0)
-        # Sources were inserted in pass order, so j's prior edges decide
-        # whether these peers can share an anchor.
-        for earlier, later in combinations(sources.values(), 2):
-            for (i, u), (j, v) in product(earlier, later):
-                check()
-                if i not in matches[j]:
-                    constraint(((u, 1), (v, 1)), -math.inf, 1)
+        for slots in sources.values():
+            check()
+            constraint([(diagonal[anchor], -1), *((j, 1) for j in slots)], -math.inf, 0)
 
     limits = [1] * len(pairs)
+    # One local anchor ordinal per member lets one inequality separate
+    # incompatible peers at every anchor, without enumerating triples.
+    n = len(indices)
+    ordinal = {index: i for i, index in enumerate(indices)}
+    labels = {}
+    for i, member in enumerate(indices):
+        check()
+        labels[member] = len(limits)
+        limits.append(n-1)
+        end = diagonal[indices[i+1]] if i+1 < n else len(pairs)
+        terms = [(labels[member], -1)]
+        for j in range(diagonal[member], end):
+            check()
+            anchor = ordinal[pairs[j][0]]
+            if anchor:
+                terms.append((j, anchor))
+        constraint(terms, 0, 0)
 
-    def solve(objective):
+    def relaxation(objective):
         """Minimise a sum of integer variables and check the rounded witness exactly."""
         costs = [0] * len(limits)
         for column in objective:
             costs[column] = 1
-        matrix = csr_array((values, columns, offsets), shape=(len(lower), len(limits)))
+        try:
+            matrix = csr_array((values, columns, offsets), shape=(len(lower), len(limits)))
+            check()
+            result = milp(costs, integrality=1, bounds=Bounds(0, limits),
+                          constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
+        except OverflowError:
+            raise MemoryError from None  # Solver representation exhausted.
         check()
-        result = milp(costs, integrality=1, bounds=Bounds(0, limits),
-                      constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
-        check()
-        if not result.success:
+        if result.status == 1:  # SciPy iteration or time limit, possibly with a partial solution.
+            raise MemoryError
+        if result.status != 0 or not result.success:
             raise ValueError
         solution = []
         for value, limit in zip(result.x, limits, strict=True):
@@ -292,12 +319,39 @@ def _joint_groups(indices, faces, matches, incumbent, check):
             raise ValueError
         return solution
 
-    solution = solve(diagonal.values())
-    count = sum(solution[j] for j in diagonal.values())
-    if count > incumbent:
-        raise ValueError  # The preliminary grouping is a feasible bound.
-    if count == incumbent:
+    def solve(digit=None):
+        """Separate incompatible pairs before accepting a count or fixing a digit."""
+        while True:
+            solution = relaxation(diagonal.values() if digit is None else [digit])
+            if digit is None:
+                count = sum(solution[j] for j in diagonal.values())
+                if count > incumbent:
+                    raise ValueError  # The preliminary grouping is a feasible bound.
+                if count == incumbent:
+                    return None  # Even this relaxation cannot improve it.
+
+            peers = defaultdict(list)
+            for member, label in labels.items():
+                check()
+                group = peers[solution[label]]
+                for earlier in group:
+                    check()
+                    if earlier not in matches[member]:
+                        # Labels lie in [0, n-1]. Exactly one choice of bit
+                        # works for distinct labels and neither for equal ones.
+                        bit = len(limits)
+                        limits.append(1)
+                        constraint(((labels[earlier], 1), (label, -1), (bit, n)), 1, n-1)
+                group.append(member)
+            # Every new row excludes its pair permanently. At most one
+            # additional bit and one sparse row per incompatible pair.
+            if len(solution) == len(limits):
+                return solution
+
+    solution = solve()
+    if solution is None:
         return None
+    count = sum(solution[j] for j in diagonal.values())
 
     # Fixed count means exactly n-count non-diagonal edges. Subtract their
     # common minimum and divide out common factors before forming digits.
@@ -319,7 +373,7 @@ def _joint_groups(indices, faces, matches, incumbent, check):
             weights[column] //= divisor
         digits = _cost_digits(weights, selected, limits, constraint, check)
         for digit in reversed(digits):
-            solution = solve([digit])
+            solution = solve(digit)
             constraint([(digit, 1)], solution[digit], solution[digit])
         encoded = sum(solution[j] << (8*i) for i, j in enumerate(digits))
         actual = sum(cost for j, cost in distances.items() if solution[j])
@@ -380,6 +434,18 @@ def associate(
                 continue
             anchors = [i for i in part if i in groups]
             if len(anchors) <= max(2, max(counts.values())):
+                continue
+            # Later proposals point only to earlier neighbours. Walking
+            # backwards greedily certifies a set of mutually incompatible
+            # proposals, each of which requires its own group.
+            blocked = set()
+            independent = 0
+            for member in reversed(part):
+                check()
+                if member not in blocked:
+                    independent += 1
+                    blocked.update(matches[member])
+            if len(anchors) <= independent:
                 continue
             revised = _joint_groups(part, faces, matches, len(anchors), check)
             if revised is not None:
