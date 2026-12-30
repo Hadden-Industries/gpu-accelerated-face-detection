@@ -205,12 +205,18 @@ def _observations(
     return MappingProxyType(observations)
 
 
+class _SolverLimit(Exception):
+    """The solver exhausted its search or representation capacity."""
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage,
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
     if isinstance(error, (CancelledError, AsyncCancelledError)):
         return "cancelled", f"{stage}-cancelled"
+    if isinstance(error, _SolverLimit):
+        return "resource-limit", f"{stage}-solver-limit"
     if isinstance(error, MemoryError):
         return "resource-limit", f"{stage}-memory"
     if isinstance(error, ImportError):

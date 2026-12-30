@@ -660,6 +660,46 @@ def test_incompatible_tiles_certify_global_group_count(monkeypatch, n):
     assert sizes == []
 
 
+@pytest.mark.parametrize("n", [2, 3, 4])
+@pytest.mark.parametrize("swap", [False, True])
+def test_one_bridge_certifies_tile_group_count(monkeypatch, n, swap):
+    """Only the bridge can share a tile pair. It joins the nearest left face and global."""
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.milp
+    calls = 0
+    matching = _association.maximum_bipartite_matching
+    edge_counts = []
+
+    def record_graph(graph, **kwargs):
+        edge_counts.append(graph.nnz)
+        return matching(graph, **kwargs)
+
+    def record(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(_association, "maximum_bipartite_matching", record_graph)
+    monkeypatch.setattr(_association, "milp", record)
+    left = [1050+i/n for i in range(n)]
+    right = [1056] + [1062+i/n for i in range(n-1)]
+    first, second = (right, left) if swap else (left, right)
+    result, encoder = three_pass([shifted(x) for x in first],
+                                 [shifted(x-1024) for x in second], True)
+    assert result.status == "ok", result
+    # Each detector reports FP32 locations relative to its own window.
+    a = [float(np.float32(x)) for x in first]
+    b = [1024+float(np.float32(x-1024)) for x in second]
+    near, far = (b, a) if swap else (a, b)
+    expected = near[:-1] + [(near[-1]+2*1056)/3] + far[1:]
+    assert sorted(face.box[0] for face in result.observations.values()) == expected
+    assert len(encoder.aligned) == 2*n-1
+    assert calls == 0
+    # In swapped order the reverse independent set already proves the count.
+    assert edge_counts == ([] if swap else [n])
+
+
 @pytest.mark.parametrize("last,expected", [(1056, [1054]), (1062, [1053, 1062])])
 def test_three_pass_fusion_requires_every_member(last, expected):
     """At half scale the global face matches both tiles, which may disagree by 12px."""
@@ -834,6 +874,10 @@ def test_joint_assignment_failure_is_atomic(monkeypatch, status, stage):
     result, encoder = three_pass([shifted(1052), shifted(1062)], [shifted(23), shifted(38)], True, check)
     expected = "resource-limit" if status in ("solver-limit", "overflow") else status
     assert called == stage and result.status == expected and not hasattr(result, "observations")
+    if status in ("solver-limit", "overflow"):
+        assert result.reason == "analysis-solver-limit"
+    if status == "resource-limit":
+        assert result.reason == "analysis-memory"
     assert not encoder.aligned
 
 

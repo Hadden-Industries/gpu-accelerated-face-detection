@@ -10,8 +10,9 @@ import math
 import networkx as nx
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
 
+from ._session import _SolverLimit
 from .analysis import ReferenceSettings
 
 
@@ -197,6 +198,61 @@ def _components(matches, check):
     return parts.values()
 
 
+def _certified_by_pair(part, faces, matches, counts, incumbent, check):
+    """Two passes need at least their combined size minus a maximum matching."""
+    largest = max(counts.values())
+    if 2*largest < incumbent:
+        return False
+
+    # Each compatible edge belongs to one pair. Ignore pairs too small
+    # to certify even if they have no edges.
+    edges = defaultdict(list)
+    for member in part:
+        check()
+        source = faces[member].source
+        if counts[source] + largest < incumbent:
+            continue
+        for earlier in matches[member]:
+            check()
+            prior = faces[earlier].source
+            if counts[source] + counts[prior] >= incumbent:
+                edges[prior, source].append((earlier, member))
+
+    # Descending sizes let us stop each scan at the first ineligible
+    # pair. Every pair visited before a certificate has at least one edge.
+    eligible = (s for s in counts if counts[s] + largest >= incumbent)
+    sources = sorted(eligible, key=counts.get, reverse=True)
+    for i, source in enumerate(sources):
+        check()
+        for j in range(i+1, len(sources)):
+            check()
+            other = sources[j]
+            slack = counts[source] + counts[other] - incumbent
+            if slack < 0:
+                break
+            a, b = sorted((source, other))
+            pairs = edges.pop((a, b), ())
+            if len(pairs) <= slack:
+                return True
+            if not slack:
+                continue  # Any edge rules out this certificate.
+            # Omit isolated vertices so one large pass touching many
+            # small passes costs space and setup only for actual edges.
+            left, right = {}, {}
+            rows, columns = [], []
+            for u, v in pairs:
+                check()
+                rows.append(left.setdefault(u, len(left)))
+                columns.append(right.setdefault(v, len(right)))
+            graph = csr_array(([1] * len(pairs), (rows, columns)), shape=(len(left), len(right)))
+            check()
+            partners = maximum_bipartite_matching(graph, perm_type="column")
+            check()
+            if (partners >= 0).sum() <= slack:
+                return True
+    return False
+
+
 def _cost_digits(weights, selected, limits, constraint, check):
     """Append sparse base-256 addition equations, returning low-to-high digit columns."""
     digits = []
@@ -297,10 +353,10 @@ def _joint_groups(indices, faces, matches, incumbent, check):
             result = milp(costs, integrality=1, bounds=Bounds(0, limits),
                           constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
         except OverflowError:
-            raise MemoryError from None  # Solver representation exhausted.
+            raise _SolverLimit from None
         check()
         if result.status == 1:  # SciPy iteration or time limit, possibly with a partial solution.
-            raise MemoryError
+            raise _SolverLimit
         if result.status != 0 or not result.success:
             raise ValueError
         solution = []
@@ -446,6 +502,8 @@ def associate(
                     independent += 1
                     blocked.update(matches[member])
             if len(anchors) <= independent:
+                continue
+            if _certified_by_pair(part, faces, matches, counts, len(anchors), check):
                 continue
             revised = _joint_groups(part, faces, matches, len(anchors), check)
             if revised is not None:
