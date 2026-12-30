@@ -47,8 +47,11 @@ class ReferenceSettings:
     BGR8 [0,255] to YuNet and SFace. Use alignCrop's five upright pixel
     landmarks in Observation order, 112-square template and linear warp.
     SFace takes no normalized keypoints. Flip only the aligned image.
-    Native 1280 tiles at 1024 stride require explicit association limits
-    (IoU and point displacement as a fraction of the smaller short side).
+    Native 1280 tiles at 1024 stride require explicit decimal limits.
+    Complete faces must meet the minimum IoU and stay within the maximum
+    Euclidean displacement per point as a fraction of the smaller short
+    side, both inclusive. With missing landmarks, the four projected
+    FP32 box measurement intervals must overlap beyond endpoint contact.
     Weighted comparison uses model scores, with no calibration implied.
     """
 

@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import combinations, groupby, product
 import math
 
@@ -15,14 +16,14 @@ from .analysis import ReferenceSettings
 
 @dataclass(frozen=True, slots=True)
 class Detection:
-    """Trace a proposal to its pass, keeping YuNet's within-pass separation."""
+    """Keep projected proposals exact through association and weighted fusion."""
 
-    box: tuple[float, float, float, float]
-    landmarks: tuple[tuple[float, float], ...] | None
+    box: tuple[Fraction, Fraction, Fraction, Fraction]
+    landmarks: tuple[tuple[Fraction, Fraction], ...] | None
     score: float
     source: int
-    # Detector x, y, width and height as (tile offset, lower, upper).
-    intervals: tuple[tuple[int, float, float], ...] = ()
+    # Upright rounding intervals for detector x, y, width and height.
+    intervals: tuple[tuple[Fraction, Fraction], ...] = ()
 
 
 def origins(length: int) -> Iterator[int]:
@@ -32,7 +33,7 @@ def origins(length: int) -> Iterator[int]:
     yield last
 
 
-def _compatible(a: Detection, b: Detection, settings: ReferenceSettings) -> bool:
+def _compatible(a: Detection, b: Detection, minimum_iou: Fraction, point_tolerance: Fraction) -> bool:
     """Require matching geometry across different views, never identity scores."""
     if a.source == b.source:
         return False
@@ -43,18 +44,18 @@ def _compatible(a: Detection, b: Detection, settings: ReferenceSettings) -> bool
         if not a.intervals or not b.intervals:
             return False
         return all(
-            math.fsum((dx-dy, lo, -other_hi)) < 0
-            and math.fsum((dy-dx, other_lo, -hi)) < 0
-            for (dx, lo, hi), (dy, other_lo, other_hi) in zip(a.intervals, b.intervals)
+            lo < other_hi and other_lo < hi
+            for (lo, hi), (other_lo, other_hi) in zip(a.intervals, b.intervals)
         )
     x, y, r, d = a.box
     u, v, s, t = b.box
-    area = max(0., min(r, s)-max(x, u)) * max(0., min(d, t)-max(y, v))
+    area = max(0, min(r, s)-max(x, u)) * max(0, min(d, t)-max(y, v))
     union = (r-x)*(d-y) + (s-u)*(t-v) - area
-    if area < settings.minimum_iou * union:
+    if area < minimum_iou * union:
         return False
-    limit = settings.point_tolerance * min(r-x, d-y, s-u, t-v)
-    return all(math.dist(p, q) <= limit for p, q in zip(a.landmarks, b.landmarks))
+    limit_squared = (point_tolerance * min(r-x, d-y, s-u, t-v))**2
+    return all((px-qx)**2 + (py-qy)**2 <= limit_squared
+               for (px, py), (qx, qy) in zip(a.landmarks, b.landmarks))
 
 
 def _merge(group: list[Detection], weighted: bool) -> Detection:
@@ -63,10 +64,11 @@ def _merge(group: list[Detection], weighted: bool) -> Detection:
     best = max(usable or group, key=lambda face: face.score)
     if not weighted or len(usable) < 2 or not best.score:
         return best
-    total = math.fsum(face.score for face in usable)
+    weights = [Fraction(face.score) for face in usable]
+    total = sum(weights)
 
     def average(values):
-        return math.fsum(face.score * v for face, v in zip(usable, values)) / total
+        return sum(weight * v for weight, v in zip(weights, values)) / total
 
     box = tuple(map(average, zip(*(face.box for face in usable))))
     points = tuple(tuple(map(average, zip(*column)))
@@ -76,14 +78,22 @@ def _merge(group: list[Detection], weighted: bool) -> Detection:
 
 def _distance(a: Detection, b: Detection) -> float:
     """Charge both corner motion and corresponding landmark motion in pixels."""
-    corners = math.dist(a.box[:2], b.box[:2]) + math.dist(a.box[2:], b.box[2:])
+    def displacement(p, q):
+        # Convert only the displacement to solver precision. Rounding absolute
+        # positions first can change a tie when both faces move together.
+        return math.hypot(p[0]-q[0], p[1]-q[1])
+
+    corners = displacement(a.box[:2], b.box[:2]) + displacement(a.box[2:], b.box[2:])
     if a.landmarks is None or b.landmarks is None:
         return corners
-    return corners + math.fsum(math.dist(p, q) for p, q in zip(a.landmarks, b.landmarks))
+    return corners + math.fsum(displacement(p, q) for p, q in zip(a.landmarks, b.landmarks))
 
 
 def _prior_matches(faces, settings, check):
     """Sweep once, indexing compatible edges by the later pass's proposal."""
+    # Profile limits are declared decimals. Detector measurements are binary.
+    minimum_iou = Fraction(str(settings.minimum_iou))
+    point_tolerance = Fraction(str(settings.point_tolerance))
     matches = [{} for _ in faces]
     active = []
     for index in sorted(range(len(faces)), key=lambda i: faces[i].box[0]):
@@ -94,7 +104,7 @@ def _prior_matches(faces, settings, check):
             check()
             if faces[other].box[3] <= top or bottom <= faces[other].box[1]:
                 continue
-            if _compatible(faces[index], faces[other], settings):
+            if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
                 earlier, later = sorted((index, other))
                 matches[later][earlier] = _distance(faces[index], faces[other])
         active.append(index)

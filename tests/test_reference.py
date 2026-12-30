@@ -251,6 +251,110 @@ def test_distinct_fp32_measurements_are_not_coincident(column, value, toward, re
     assert sum(bool(face.vectors) for face in result.observations.values()) == 1
 
 
+def scaled_faces(side, first, native=None, *, weighted=False, vertical=False, other=None):
+    """Run a resized pass and optionally the four native windows of a square."""
+    def orient(row):
+        if not vertical:
+            return row
+        return [v for i in range(0, 14, 2) for v in (row[i+1], row[i])] + [row[-1]]
+
+    rows = [orient(row) for row in (native, other) if row]
+    detector = Detector([orient(first)], *([rows, [], [], []] if rows else []))
+    settings = dict(tiles=True, minimum_iou=.7, point_tolerance=.08, weighted=weighted) if native else {}
+    encoder = Encoder(*([[1, 0]] * (2+2*len(rows))))
+    result = session(detector, encoder, **settings).analyze(
+        replace(REQUEST, width=side, height=side, rgb=bytes(side*side*3)))
+    assert result.status == "ok", result
+    assert detector.calls[0][0] == (1600, 1600)
+    faces = list(result.observations.values())
+    assert len(encoder.aligned) == sum(bool(face.vectors) for face in faces)
+    return faces
+
+
+def neighbours(value):
+    """The FP32 predecessor, the value and the successor."""
+    value = np.float32(value)
+    return np.nextafter(value, -np.inf), value, np.nextafter(value, np.inf)
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("edge,column,expected", [(99.5, 4, [False, True, True]),
+                                                  (199.5, 6, [True, False, False])])
+def test_scaled_half_open_alignment(vertical, edge, column, expected):
+    """The first pixel centre maps to 110 and the excluded far edge to 220."""
+    first = [100, 100, 100, 100, 120, 130, 180, 130, 150, 150, 130, 170, 170, 170, .8]
+    for coordinate, valid in zip(neighbours(edge), expected):
+        first[column] = coordinate
+        face, = scaled_faces(1760, first, vertical=vertical)
+        assert bool(face.vectors) == valid
+    assert face.box == (110., 110., 220., 220.)
+    assert all(type(v) is float for v in face.box)
+
+
+def test_scaled_alignment_after_fusion():
+    """Two inclusive tops stay inclusive at the mean, including in alignCrop."""
+    first = [100, 100, 100, 100, 120, 99.5, 180, 130, 150, 150, 130, 170, 170, 170, .8]
+    native = [110, 112, 110, 110, 132, 111.5, 198, 143, 165, 165, 143, 187, 187, 187, .8]
+    face, = scaled_faces(1760, first, native, weighted=True)
+    assert face.vectors and face.box[1] == 111 and face.landmarks[0][1] == 110.5
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_scaled_incomplete_contact(vertical, weighted):
+    """Global lower and native upper endpoints touch at 126 + 3.5 steps."""
+    step = 2**-17
+    first = [100, 100, 90+3*step, 90, np.nan, 120, 170, 120, 145, 145, 120, 170, 170, 170, .8]
+    for extent, count in zip(neighbours(126+3*step), (2, 2, 1)):
+        native = [140, 140, extent, 126, 160, 170, 240, 170, 195, 200, 170, 230, 221, 230, .8]
+        faces = scaled_faces(2240, first, native, weighted=weighted, vertical=vertical)
+        assert len(faces) == count
+        assert sum(bool(face.vectors) for face in faces) == 1
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("x,nx", [(364, 490), (264, 360)])
+def test_scaled_iou_translation(vertical, weighted, x, nx):
+    """A 91 by 130 box wholly inside a 130 square has exactly .7 IoU."""
+    points = [x+25, 130, x+70, 130, x+50, 150, x+25, 170, x+70, 170]
+    first = [x, 100, 100, 100, *points, .8]
+    for extent, count in zip(neighbours(91), (2, 1, 1)):
+        native = [nx, 130, extent, 130, *((p+.5)*1.3-.5 for p in points), .8]
+        faces = scaled_faces(2080, first, native, weighted=weighted, vertical=vertical)
+        assert len(faces) == count and all(face.vectors for face in faces)
+
+
+def test_scaled_tie_translation():
+    """Interchanging -.2 and 3.8 pixel offsets leaves the same corner distance."""
+    remaining = []
+    for x, nx in [(264, 343), (464, 603)]:
+        points = [x+25, 494, x+70, 494, x+50, 514, x+25, 534, x+70, 534]
+        first = [x, 464, 100, 100, *points, .9]
+        scaled = [(p+.5)*1.3-.5 for p in points]
+        a = [nx, 607, 130, 130, *scaled, .8]
+        b = [nx+4, 603, 130, 130, *scaled, .8]
+        merged, other = scaled_faces(2080, first, a, other=b)
+        assert merged.box[:2] == (nx+.2, 603.2)
+        remaining.append(other.box[1])
+    assert remaining[0] == remaining[1]
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("y,equal_count", [(129.5, 1), (130, 2)])
+def test_scaled_point_distance(vertical, weighted, y, equal_count):
+    """142.5 is exact. FP32 143.05 adds an orthogonal error to the 8.8px delta."""
+    for eye, count in zip(neighbours(122.5), (1, equal_count, 2)):
+        points = [y, 170, 130, 150, 150, 130, 170, 170, 170]
+        first = [100, 100, 100, 100, eye, *points, .8]
+        native = [110, 110, 110, 110, 126, *((p+.5)*1.1-.5 for p in points), .8]
+        faces = scaled_faces(1760, first, native, weighted=weighted, vertical=vertical)
+        assert len(faces) == count and all(face.vectors for face in faces)
+        if count == 1 and eye == 122.5:
+            assert faces[0].landmarks[0][int(vertical)] == (130.4 if weighted else 134.8)
+
+
 def three_pass(first, second, weighted, check=lambda: None):
     """Include a half-scale global face at upright x=1056."""
     global_row = [528, 5, 50, 50, 537.75, 19.75, 567.75, 19.75, 552.75, 29.75,

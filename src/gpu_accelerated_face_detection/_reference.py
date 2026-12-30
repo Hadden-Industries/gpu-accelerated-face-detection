@@ -3,6 +3,7 @@
 import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from fractions import Fraction
 from typing import Protocol
 
 import cv2
@@ -41,31 +42,41 @@ def _rounding_intervals(measurements, sx, sy, dx, dy):
             below = value - (above-value)
         if not math.isfinite(above):
             above = value + (value-below)
-        # Keep translation separate so near-zero endpoints survive a tile offset.
-        intervals.append((offset, (below+value)*.5*scale, (above+value)*.5*scale))
+        # Adjacent FP32 midpoints fit exactly in binary64, even at zero.
+        intervals.append((offset + Fraction((below+value)/2)*scale,
+                          offset + Fraction((above+value)/2)*scale))
     return tuple(intervals)
 
 
-def _alignable(box, landmarks) -> bool:
-    """Require five distinct, ordered, non-collinear points on this face.
-
-    Both published and native coordinates must work, including after fusion.
-    """
+def _valid_points(box, landmarks) -> bool:
+    """Require distinct, ordered, non-collinear centres in a half-open box."""
     if landmarks is None:
         return False
     left, top, right, bottom = box
 
-    def valid(points):
-        """Check pixel centres against the clipped box in half-open edge units."""
-        (x, y), (a, b), _, mouth1, mouth2 = points
-        return (
-            all(u >= 0 and v >= 0 and left <= u+.5 < right and top <= v+.5 < bottom
-                for u, v in points)
-            and len(set(points)) == 5 and x <= a and mouth1[0] <= mouth2[0]
-            and any((a-x)*(v-y) != (b-y)*(u-x) for u, v in points[2:])
-        )
+    (x, y), (a, b), _, mouth1, mouth2 = landmarks
+    return (
+        all(u >= 0 and v >= 0 and 2*left <= 2*u+1 < 2*right and 2*top <= 2*v+1 < 2*bottom
+            for u, v in landmarks)
+        and len(set(landmarks)) == 5 and x <= a and mouth1[0] <= mouth2[0]
+        and any((a-x)*(v-y) != (b-y)*(u-x) for u, v in landmarks[2:])
+    )
 
-    return valid(landmarks) and valid(tuple(map(tuple, np.array(landmarks, np.float32).tolist())))
+
+def _alignable(box, landmarks) -> bool:
+    """Check published coordinates and the FP32 points actually passed to OpenCV."""
+    return _valid_points(box, landmarks) and _valid_points(
+        box, tuple(map(tuple, np.array(landmarks, np.float32).tolist())))
+
+
+def _publish_geometry(box, landmarks):
+    """Require alignment to survive both projection and publication, including after fusion."""
+    edges = tuple(map(float, box))
+    if _valid_points(box, landmarks):
+        points = tuple((float(x), float(y)) for x, y in landmarks)
+        if _alignable(edges, points):
+            return edges, points
+    return edges, None
 
 
 @contextmanager
@@ -142,22 +153,28 @@ class Reference:
             return
         if type(rows) is not np.ndarray or rows.ndim != 2 or rows.shape[1] != 15 or rows.dtype != np.float32:
             raise ValueError
-        sx, sy = width / size[0], height / size[1]
+        sx, sy = Fraction(width, size[0]), Fraction(height, size[1])
         for row in rows:
             self.check()
             x, y, w, h, *points, score = row.tolist()
             if not all(map(math.isfinite, (x, y, w, h, score))) or not 0 <= score <= 1:
                 raise ValueError
             # Require visible evidence in this pass, but clip only at photo edges.
-            if max(0., x) >= min(size[0], x+w) or max(0., y) >= min(size[1], y+h):
+            x, y, w, h = map(Fraction, (x, y, w, h))
+            if max(0, x) >= min(size[0], x+w) or max(0, y) >= min(size[1], y+h):
                 raise ValueError
-            box = (max(0., dx+x*sx), max(0., dy+y*sy),
+            box = (max(0, dx+x*sx), max(0, dy+y*sy),
                    min(frame_width, dx+(x+w)*sx), min(frame_height, dy+(y+h)*sy))
             # alignCrop takes pixel centres, while box coordinates denote edges.
-            landmarks = tuple((dx+(a+.5)*sx-.5, dy+(b+.5)*sy-.5)
-                              for a, b in zip(points[::2], points[1::2]))
+            landmarks = None
+            if all(map(math.isfinite, points)):
+                half = Fraction(1, 2)
+                landmarks = tuple((dx+(Fraction(a)+half)*sx-half, dy+(Fraction(b)+half)*sy-half)
+                                  for a, b in zip(points[::2], points[1::2]))
+                if self.settings.tiles and _publish_geometry(box, landmarks)[1] is None:
+                    landmarks = None
             intervals = _rounding_intervals(row[:4], sx, sy, dx, dy) if self.settings.tiles else ()
-            yield Detection(box, landmarks if _alignable(box, landmarks) else None, score, source, intervals)
+            yield Detection(box, landmarks, score, source, intervals)
 
     def _feature(self, crop: np.ndarray) -> np.ndarray | None:
         """Detach one SFace row before another call can overwrite it."""
@@ -168,13 +185,13 @@ class Reference:
             return None
         return _unit(raw[0].astype(np.float64))
 
-    def _crop(self, image: np.ndarray, face: Detection) -> np.ndarray | None:
+    def _crop(self, image: np.ndarray, box, landmarks, score: float) -> np.ndarray | None:
         """Align prechecked points on the original frame for either operation."""
         self.check()
-        left, top, right, bottom = face.box
-        points = [v for point in face.landmarks for v in point]
+        left, top, right, bottom = box
+        points = [v for point in landmarks for v in point]
         # OpenCV 5.1 alignCrop indexes (0, 4+i). A flat array may bind as a column.
-        row = np.array([[left, top, right-left, bottom-top, *points, face.score]], np.float32)
+        row = np.array([[left, top, right-left, bottom-top, *points, score]], np.float32)
         crop = self.encoder.alignCrop(image, row)
         self.check()
         if type(crop) is not np.ndarray or crop.shape != (112, 112, 3) or crop.dtype != np.uint8:
@@ -197,26 +214,27 @@ class Reference:
     def _observe(self, image: np.ndarray, face: Detection) -> Observation:
         """Measure quality before embedding can recycle the aligned pixels."""
         self.check()
-        if not _alignable(face.box, face.landmarks):
+        box, landmarks = _publish_geometry(face.box, face.landmarks)
+        if landmarks is None:
             return Observation(
-                box=face.box, score=face.score, tier="unusable", vectors={},
+                box=box, score=face.score, tier="unusable", vectors={},
                 missing={self.space.id: "missing-landmarks"},
             )
-        crop = self._crop(image, face)
+        crop = self._crop(image, box, landmarks, face.score)
         if crop is None:
             return Observation(
-                box=face.box, landmarks=face.landmarks, score=face.score, tier="unusable",
+                box=box, landmarks=landmarks, score=face.score, tier="unusable",
                 vectors={}, missing={self.space.id: "unaligned"},
             )
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        (x, y), (a, b) = face.landmarks[:2]
+        (x, y), (a, b) = landmarks[:2]
         cues = QualityCues(
             eye_distance=math.hypot(a-x, b-y), roll_degrees=math.degrees(math.atan2(b-y, a-x)),
             mean_luma=float(gray.mean()), laplacian_variance=float(cv2.Laplacian(gray, cv2.CV_64F).var()),
         )
         vector = self._embedding(crop)
         return Observation(
-            box=face.box, landmarks=face.landmarks, score=face.score, cues=cues,
+            box=box, landmarks=landmarks, score=face.score, cues=cues,
             tier="uncertain" if vector is not None else "unusable",
             vectors={} if vector is None else {self.space.id: vector},
             missing={self.space.id: "invalid-vector"} if vector is None else {},
@@ -244,7 +262,7 @@ class Reference:
     def reembed(self, image: np.ndarray, geometry: Geometry) -> bytes | MissingReason:
         """Embed prechecked geometry without running the detector."""
         # alignCrop reads only landmarks. The score slot is unused for stored geometry.
-        crop = self._crop(image, Detection(geometry.box, geometry.landmarks, 0., 0))
+        crop = self._crop(image, geometry.box, geometry.landmarks, 0.)
         if crop is None:
             return "unaligned"
         vector = self._embedding(crop)
