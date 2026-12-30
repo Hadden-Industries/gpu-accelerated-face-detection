@@ -49,10 +49,11 @@ def _rounding_intervals(measurements, sx, sy, dx, dy):
 
 
 def _valid_points(box, landmarks) -> bool:
-    """Require distinct, ordered, non-collinear centres in a half-open box."""
+    """Test half-open containment and non-collinearity without rounding any arithmetic."""
     if landmarks is None:
         return False
-    left, top, right, bottom = box
+    left, top, right, bottom = map(Fraction, box)
+    landmarks = tuple((Fraction(u), Fraction(v)) for u, v in landmarks)
 
     (x, y), (a, b), _, mouth1, mouth2 = landmarks
     return (
@@ -63,20 +64,64 @@ def _valid_points(box, landmarks) -> bool:
     )
 
 
-def _alignable(box, landmarks) -> bool:
-    """Check published coordinates and the FP32 points actually passed to OpenCV."""
-    return _valid_points(box, landmarks) and _valid_points(
-        box, tuple(map(tuple, np.array(landmarks, np.float32).tolist())))
+def _native_points(landmarks):
+    """Return the exact binary coordinates read by alignCrop from the row."""
+    return tuple(map(tuple, np.array(landmarks, np.float32).tolist()))
+
+
+def _validated_native_points(box, landmarks):
+    """Require eligibility both before and after the FP32 crop conversion."""
+    if not _valid_points(box, landmarks):
+        return None
+    native = _native_points(landmarks)
+    return native if _valid_points(box, native) else None
+
+
+def _publish_axis(low, high, values, native):
+    """Round one proven-valid axis jointly, preserving every native coordinate."""
+    half = Fraction(1, 2)
+    # Only move a rounded edge if it would exclude a native centre. One
+    # outward step brackets the exact edge and cannot cross an integer frame limit.
+    if Fraction(min(native)) + half < low:
+        low = math.nextafter(low, -math.inf)
+    if Fraction(max(native)) + half >= high:
+        high = math.nextafter(high, math.inf)
+
+    # Compute the first and last representable pixel coordinates inside
+    # the published edges. Clamping toward an eligible native point stays
+    # in its FP32 rounding cell, even when binary64 spacing changes at an edge.
+    start, stop = Fraction(low) - half, Fraction(high) - half
+    first, last = float(start), float(stop)
+    if first < start:
+        first = math.nextafter(first, math.inf)
+    if last >= stop:
+        last = math.nextafter(last, -math.inf)
+    return low, high, tuple(min(last, max(first, value)) for value in values)
 
 
 def _publish_geometry(box, landmarks):
-    """Require alignment to survive both projection and publication, including after fusion."""
+    """Preserve exact and native eligibility through publication, including after fusion."""
     edges = tuple(map(float, box))
-    if _valid_points(box, landmarks):
-        points = tuple((float(x), float(y)) for x, y in landmarks)
-        if _alignable(edges, points):
-            return edges, points
-    return edges, None
+    native = _validated_native_points(box, landmarks)
+    if native is None:
+        return edges, None
+    points = tuple((float(x), float(y)) for x, y in landmarks)
+    if _valid_points(edges, points) and _valid_points(edges, native):
+        return edges, points
+
+    xs, ys = zip(*points)
+    nx, ny = zip(*native)
+    left, right, xs = _publish_axis(edges[0], edges[2], xs, nx)
+    top, bottom, ys = _publish_axis(edges[1], edges[3], ys, ny)
+    edges = left, top, right, bottom
+    points = tuple(zip(xs, ys))
+    # Binary64 rounding can also make a non-collinear set collinear.
+    # In that case the already verified crop itself supplies a valid representation.
+    if not _valid_points(edges, native):
+        return edges, None
+    if not _valid_points(edges, points) or _native_points(points) != native:
+        points = native
+    return edges, points
 
 
 @contextmanager
@@ -255,7 +300,7 @@ class Reference:
             and geometry.preprocessing == self.profile.preprocessing
             and geometry.revision == self.settings.geometry
             and (geometry.width, geometry.height) == (width, height)
-            and _alignable(geometry.box, geometry.landmarks)
+            and _validated_native_points(geometry.box, geometry.landmarks) is not None
         )
 
     @_native_errors()

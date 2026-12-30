@@ -1,7 +1,10 @@
 """Exercise the private OpenCV reference through G1 with model-free doubles."""
 
 from dataclasses import replace
+from fractions import Fraction
 from itertools import combinations
+import json
+import math
 import struct
 
 import cv2
@@ -251,15 +254,17 @@ def test_distinct_fp32_measurements_are_not_coincident(column, value, toward, re
     assert sum(bool(face.vectors) for face in result.observations.values()) == 1
 
 
+def orient(row, vertical):
+    """Transpose a detector row to exercise the other axis."""
+    if not vertical:
+        return row
+    return [v for i in range(0, 14, 2) for v in (row[i+1], row[i])] + [row[-1]]
+
+
 def scaled_faces(side, first, native=None, *, weighted=False, vertical=False, other=None):
     """Run a resized pass and optionally the four native windows of a square."""
-    def orient(row):
-        if not vertical:
-            return row
-        return [v for i in range(0, 14, 2) for v in (row[i+1], row[i])] + [row[-1]]
-
-    rows = [orient(row) for row in (native, other) if row]
-    detector = Detector([orient(first)], *([rows, [], [], []] if rows else []))
+    rows = [orient(row, vertical) for row in (native, other) if row]
+    detector = Detector([orient(first, vertical)], *([rows, [], [], []] if rows else []))
     settings = dict(tiles=True, minimum_iou=.7, point_tolerance=.08, weighted=weighted) if native else {}
     encoder = Encoder(*([[1, 0]] * (2+2*len(rows))))
     result = session(detector, encoder, **settings).analyze(
@@ -297,6 +302,65 @@ def test_scaled_alignment_after_fusion():
     native = [110, 112, 110, 110, 132, 111.5, 198, 143, 165, 165, 143, 187, 187, 187, .8]
     face, = scaled_faces(1760, first, native, weighted=True)
     assert face.vectors and face.box[1] == 111 and face.landmarks[0][1] == 110.5
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("start,expected", [(101, (False, True, True)), (1, (False, False, True))])
+def test_scaled_inclusive_centre_requires_native_eligibility(vertical, start, expected):
+    """At start 1, the centre rounds below 1.2675 in FP32 before publication."""
+    first = [start, 100, 100, 100, 0, 120, start+80, 130, start+50, 150,
+             start+30, 170, start+70, 170, .875]
+    for point, valid in zip(neighbours(start-.5), expected):
+        first[4] = point
+        face, = scaled_faces(2028, first, vertical=vertical)
+        assert bool(face.vectors) == valid
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_published_inclusive_centre_round_trip(vertical, weighted):
+    """The scaled edge and eye straddle 128, where binary64 spacing doubles."""
+    first = [101, 100, 100, 100, 100.5, 120, 180, 130, 150, 150, 130, 170, 170, 170, .875]
+    native = [128, 127, 127, 127, 127.5, 152, 228, 165, 190, 190, 165, 216, 216, 216, .875]
+    detector = Detector([orient(first, vertical)], [orient(native, vertical)], [], [], [])
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.08,
+                     weighted=weighted)
+    request = replace(REQUEST, width=2028, height=2028, rgb=bytes(2028**2*3))
+    result = active.analyze(request)
+    assert result.status == "ok", result
+    face, = result.observations.values()
+    axis = int(vertical)
+    edge = Fraction("128.00875" if weighted else "128.0175")
+    assert face.box[axis] == float(edge)
+    assert face.vectors == {"xy": struct.pack("<ff", 1, 0)}
+    assert all(type(v) is float for row in (face.box, *face.landmarks) for v in row)
+    assert Fraction(face.landmarks[0][axis]) + Fraction(1, 2) >= Fraction(face.box[axis])
+    box, points = json.loads(json.dumps((face.box, face.landmarks)))
+    stored = reembed_request()
+    geometry = replace(stored.geometry["first"], width=2028, height=2028,
+                       box=tuple(box), landmarks=tuple(map(tuple, points)))
+    again = active.reembed(replace(stored, width=2028, height=2028, rgb=request.rgb,
+                                   geometry={"saved": geometry}))
+    assert again.status == "ok" and again.vectors == {"saved": face.vectors}
+    assert len(detector.calls) == 5
+    (_, original), (_, repeated) = encoder.aligned
+    assert original[4+axis] == float(np.float32(float(edge)-.5))
+    assert original[:-1] == repeated[:-1]
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+def test_exclusive_edge_rounds_onto_native_centre(vertical):
+    """The positive offset vanishes in 100 + offset, even in binary64."""
+    row = [2**-60, 5, 100, 100, 30, 40, 99.5, 40, 50, 60, 35, 80, 65, 80, .875]
+    for offset, valid in ((0., False), (2**-60, True)):
+        row[0] = offset
+        encoder = Encoder([1, 0], [1, 0])
+        face, = session(Detector([orient(row, vertical)]), encoder).analyze(REQUEST).observations.values()
+        assert bool(face.vectors) == valid
+        if valid:
+            assert face.box[2+int(vertical)] == math.nextafter(100., math.inf)
+            assert encoder.aligned[0][1][6+int(vertical)] == 99.5
 
 
 @pytest.mark.parametrize("vertical", [False, True])
@@ -668,6 +732,45 @@ def test_native_rounding_cannot_move_a_point_to_the_excluded_edge():
     result = session(Detector(), encoder).reembed(request)
     assert result.missing == {"first": {"xy": "incompatible-geometry"}}
     assert len(encoder.aligned) == 1
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("lower", [True, False])
+def test_stored_binary64_centres_before_native_rounding(axis, lower):
+    """All three submitted coordinates become 32 in the crop row."""
+    request = reembed_request()
+    first = request.geometry["first"]
+    box = [0., 0., 100., 100.]
+    box[axis if lower else axis+2] = 32.5
+    points = [(32., 32.), (40., 40.), (50., 60.), (35., 80.), (65., 80.)]
+    if not lower:
+        points = [(x/4, y/4) for x, y in points]
+        points[1] = (32., 32.)
+    geometry = {}
+    for key, coordinate in zip(("below", "at", "above"),
+                               (math.nextafter(32., 0.), 32., math.nextafter(32., math.inf))):
+        eye = [32., 32.]
+        eye[axis] = coordinate
+        points[0 if lower else 1] = tuple(eye)
+        geometry[key] = replace(first, box=tuple(box), landmarks=tuple(points))
+    encoder = Encoder(*([[1, 0]] * 6))
+    result = session(Detector(), encoder).reembed(replace(request, geometry=geometry))
+    assert result.status == "ok", result
+    eligible = {"at", "above"} if lower else set()  # Even 'below' rounds to the excluded edge.
+    assert set(result.vectors) == eligible
+    assert result.missing == {k: {"xy": "incompatible-geometry"} for k in geometry.keys()-eligible}
+    assert len(encoder.aligned) == len(eligible)
+
+
+def test_stored_collinearity_before_native_rounding():
+    """Every submitted point lies on y = 3x, although FP32 breaks the line."""
+    request = reembed_request()
+    points = tuple((x, 3*x) for x in (2.**-53, 1., 1.+2.**-23, 2., 3.))
+    geometry = replace(request.geometry["first"], box=(0, 0, 10, 10), landmarks=points)
+    encoder = Encoder([1, 0], [1, 0])
+    result = session(Detector(), encoder).reembed(replace(request, geometry={"line": geometry}))
+    assert result.missing == {"line": {"xy": "incompatible-geometry"}}
+    assert not encoder.aligned
 
 
 @pytest.mark.parametrize("code,status,reason", [
