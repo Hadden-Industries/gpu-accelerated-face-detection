@@ -1,0 +1,16 @@
+[project]
+name = "gpu-accelerated-face-detection"
+version = "0.1.0.dev0"
+requires-python = ">=3.15.3"
+dependencies = []
+
+[build-system]
+requires = ["uv_build==0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+testpaths = ["tests"]
