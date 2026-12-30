@@ -11,6 +11,7 @@ import math
 import struct
 import subprocess
 import sys
+import warnings
 
 from ._session import _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit, _resource_kind
 
@@ -33,6 +34,35 @@ def _request(sources, matches, check):
     return bytes(data)
 
 
+def _abort(child):
+    """Report whether our process and both ends of the transfer settled."""
+    try:
+        child.kill()
+    except BaseException:
+        # A failed kill can race natural exit. Still check for EOF and exit.
+        pass
+    try:
+        # Join the original Windows pipe threads, including through a venv
+        # redirector. Never resend the graph or wait indefinitely on a failed kill.
+        child.communicate(timeout=1)
+        return True
+    except BaseException as error:
+        timed_out = isinstance(error, subprocess.TimeoutExpired)
+
+    child.wait(timeout=1)
+    if timed_out:
+        # A launcher can exit with pipe threads still blocked in I/O. Let the
+        # threads close their streams instead of waiting on their buffer locks.
+        return False
+    closed = True
+    for pipe in (child.stdout, child.stdin):
+        try:
+            pipe.close()
+        except BaseException:
+            closed = False
+    return closed
+
+
 def _exchange(data, check):
     """Poll during pipe transfer, interpreter startup and opaque solver calls."""
     check()
@@ -49,40 +79,48 @@ def _exchange(data, check):
         if reply == b"R":
             raise _LaunchResourceLimit from None
         return reply
-    with child:
+    # Successful communicate closes both pipes and reaps the process. Avoid
+    # Popen.__exit__ on failure: it can block in wait or raise during close.
+    try:
+        while True:
+            check()
+            try:
+                # A responsiveness interval, never a search deadline.
+                output, _ = child.communicate(data, timeout=.05)
+                break
+            except subprocess.TimeoutExpired:
+                data = None  # The original transfer is still in progress.
+    except BaseException:
         try:
-            while True:
-                check()
-                try:
-                    # A responsiveness interval, never a search deadline.
-                    output, _ = child.communicate(data, timeout=.05)
-                    break
-                except subprocess.TimeoutExpired:
-                    data = None  # The original transfer is still in progress.
+            settled = _abort(child)
         except BaseException:
-            # Include cancellation, KeyboardInterrupt and broken transports.
-            # Drain to EOF even through a Windows venv redirector, then reap.
-            child.kill()
-            child.communicate()
-            raise
-        check()
-        if child.returncode:
-            # Loader failures can precede Python startup. Match only known
-            # NTSTATUS values, never ordinary exit codes as Win32 errors.
-            status = child.returncode & 0xFFFFFFFF
-            if status == 0xC000009A:  # STATUS_INSUFFICIENT_RESOURCES
-                return b"R"
-            if status in (
-                0xC0000007,  # STATUS_PAGEFILE_QUOTA
-                0xC0000017,  # STATUS_NO_MEMORY
-                0xC00000A1,  # STATUS_WORKING_SET_QUOTA
-                0xC000012C,  # STATUS_PAGEFILE_QUOTA_EXCEEDED
-                0xC000012D,  # STATUS_COMMITMENT_LIMIT
-                0xC00002C8,  # STATUS_COMMITMENT_MINIMUM
-            ):
-                return b"M"
-            raise RuntimeError
-        return output
+            settled = False
+        if not settled:
+            try:
+                warnings.warn_explicit("Assignment worker cleanup incomplete", RuntimeWarning,
+                                       "assignment", 1)
+            except BaseException:
+                # Even a raising warning handler is secondary to the original error.
+                pass
+        raise
+    check()
+    if child.returncode:
+        # Loader failures can precede Python startup. Match only known
+        # NTSTATUS values, never ordinary exit codes as Win32 errors.
+        status = child.returncode & 0xFFFFFFFF
+        if status == 0xC000009A:  # STATUS_INSUFFICIENT_RESOURCES
+            return b"R"
+        if status in (
+            0xC0000007,  # STATUS_PAGEFILE_QUOTA
+            0xC0000017,  # STATUS_NO_MEMORY
+            0xC00000A1,  # STATUS_WORKING_SET_QUOTA
+            0xC000012C,  # STATUS_PAGEFILE_QUOTA_EXCEEDED
+            0xC000012D,  # STATUS_COMMITMENT_LIMIT
+            0xC00002C8,  # STATUS_COMMITMENT_MINIMUM
+        ):
+            return b"M"
+        raise RuntimeError
+    return output
 
 
 def solve(sources, matches, check):

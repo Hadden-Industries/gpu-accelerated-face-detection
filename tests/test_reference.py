@@ -909,7 +909,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
 ])
 def test_parent_pipe_failure(monkeypatch, code, status, reason):
     """A transfer failure belongs to the parent after killing and draining the child."""
-    from unittest.mock import MagicMock, call
+    from unittest.mock import MagicMock
 
     child = MagicMock()
     error = OSError(errno.ENOMEM, "private") if code is None else OSError(0, "private", None, code)
@@ -919,15 +919,105 @@ def test_parent_pipe_failure(monkeypatch, code, status, reason):
     first, second = [shifted(1052), shifted(1062)] * 2, [shifted(23), shifted(38)] * 2
     result, encoder = three_pass(first, second, True, offsets=(0, 0))
     launch.assert_called_once()
-    transfer, kill, drain = child.method_calls
-    assert transfer[0] == "communicate" and transfer.args[0]
-    assert (kill, drain) == (call.kill(), call.communicate())
+    transfer, drain = child.communicate.call_args_list
+    assert transfer.args[0]
+    assert [name for name, *_ in child.method_calls][:3] == ["communicate", "kill", "communicate"]
+    child.kill.assert_called_once_with()
+    assert not drain.args and 0 < drain.kwargs["timeout"] <= 2
     assert (result.stage, result.status, result.reason) == ("analysis", status, reason)
     assert "private" not in repr(result) and not hasattr(result, "observations") and not encoder.aligned
     if code == 1455:
         monkeypatch.undo()
         retry, _ = three_pass(first, second, True, offsets=(0, 0))
         assert sorted(face.box[0] for face in retry.observations.values()) == [1049.5, 1049.5, 1060, 1060]
+
+
+@pytest.mark.parametrize("origin,status,reason", [
+    ("interrupt", None, None),
+    ("async", "cancelled", "analysis-cancelled"),
+    ("future", "cancelled", "analysis-cancelled"),
+    ("memory", "resource-limit", "analysis-memory"),
+    ("transport", "failed", "analysis-failed"),
+])
+def test_secondary_worker_cleanup_failure(monkeypatch, origin, status, reason):
+    """Even a broken drain and close cannot replace the original outcome."""
+    from asyncio import CancelledError as AsyncCancelledError
+    from concurrent.futures import CancelledError
+    from unittest.mock import MagicMock
+
+    child = MagicMock()
+    launch = MagicMock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    original = {
+        "interrupt": KeyboardInterrupt(), "async": AsyncCancelledError(), "future": CancelledError(),
+        "memory": OSError(errno.ENOMEM, "private"), "transport": BrokenPipeError("private"),
+    }[origin]
+    cancelled = origin in ("interrupt", "async", "future")
+    secondary = BrokenPipeError("private") if origin == "memory" else OSError(errno.ENOMEM, "private")
+    child.communicate.side_effect = [
+        subprocess.TimeoutExpired("worker", .05) if cancelled else original, secondary,
+    ]
+    if origin == "future":
+        child.kill.side_effect = PermissionError("private")
+    child.__exit__.side_effect = secondary
+    child.stdout.close.side_effect = secondary
+
+    def check():
+        if cancelled and child.communicate.called:
+            raise original
+
+    def analyze():
+        return three_pass([shifted(1052), shifted(1062)] * 2,
+                          [shifted(23), shifted(38)] * 2, True, check, offsets=(0, 0))
+
+    with pytest.warns(RuntimeWarning, match="worker cleanup") as warnings:
+        if origin == "interrupt":
+            with pytest.raises(KeyboardInterrupt) as caught:
+                analyze()
+            assert caught.value is original
+        else:
+            result, encoder = analyze()
+            assert (result.status, result.reason) == (status, reason)
+            assert not encoder.aligned and not hasattr(result, "observations")
+            assert "private" not in repr(result)
+    assert all("private" not in repr(item.message) for item in warnings)
+    launch.assert_called_once()
+    child.kill.assert_called_once_with()
+    transfer, drain = child.communicate.call_args_list
+    assert transfer.args[0] and not drain.args and 0 < drain.kwargs["timeout"] <= 2
+    child.wait.assert_called_once()
+    assert 0 < child.wait.call_args.kwargs["timeout"] <= 2
+    child.stdout.close.assert_called_once_with()
+    child.stdin.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("launcher_exited", [True, False])
+def test_unsettled_worker_warning_as_error(monkeypatch, launcher_exited):
+    """A launcher exit alone does not release a live worker's pipe locks."""
+    from unittest.mock import MagicMock
+    import warnings
+    from gpu_accelerated_face_detection import _assignment_worker
+
+    child = MagicMock()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+    child.kill.side_effect = PermissionError("private")
+    child.communicate.side_effect = subprocess.TimeoutExpired("private", 1)
+    if not launcher_exited:
+        child.wait.side_effect = subprocess.TimeoutExpired("private", 1)
+
+    def check():
+        if child.communicate.called:
+            raise KeyboardInterrupt
+
+    with warnings.catch_warnings(), pytest.raises(KeyboardInterrupt) as caught:
+        warnings.simplefilter("error")
+        _assignment_worker._exchange(b"graph", check)
+    assert "private" not in repr(caught.value) and caught.value.__context__ is None
+    child.kill.assert_called_once_with()
+    assert child.communicate.call_count == 2
+    child.wait.assert_called_once()
+    child.stdout.close.assert_not_called()
+    child.stdin.close.assert_not_called()
 
 
 def test_worker_preserves_binary64_costs_and_tie_order():
