@@ -51,21 +51,12 @@ def _abort(child):
         # redirector. Never resend the graph or wait indefinitely on a failed kill.
         child.communicate(timeout=1)
         return True
-    except BaseException as error:
-        timed_out = isinstance(error, subprocess.TimeoutExpired)
-
-    child.wait(timeout=1)
-    if timed_out:
-        # A launcher can exit with pipe threads still blocked in I/O. Let the
-        # threads close their streams instead of waiting on their buffer locks.
+    except BaseException:
+        # Reap the launcher if possible. Its exit cannot prove that a failed
+        # drain joined the transfer threads. Leave their streams to them:
+        # a synchronous close could block indefinitely on a buffer lock.
+        child.wait(timeout=1)
         return False
-    closed = True
-    for pipe in (child.stdout, child.stdin):
-        try:
-            pipe.close()
-        except BaseException:
-            closed = False
-    return closed
 
 
 def _exchange(data, check):

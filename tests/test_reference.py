@@ -942,7 +942,7 @@ def test_parent_pipe_failure(monkeypatch, code, status, reason):
     ("transport", "failed", "analysis-failed"),
 ])
 def test_secondary_worker_cleanup_failure(monkeypatch, origin, status, reason):
-    """Even a broken drain and close cannot replace the original outcome."""
+    """A failed drain must preserve the outcome and leave unsettled pipes alone."""
     from asyncio import CancelledError as AsyncCancelledError
     from concurrent.futures import CancelledError
     from unittest.mock import MagicMock
@@ -989,8 +989,77 @@ def test_secondary_worker_cleanup_failure(monkeypatch, origin, status, reason):
     assert transfer.args[0] and not drain.args and 0 < drain.kwargs["timeout"] <= 2
     child.wait.assert_called_once()
     assert 0 < child.wait.call_args.kwargs["timeout"] <= 2
-    child.stdout.close.assert_called_once_with()
-    child.stdin.close.assert_called_once_with()
+    child.__exit__.assert_not_called()
+    child.stdout.close.assert_not_called()
+    child.stdin.close.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, MemoryError])
+def test_interrupted_drain_after_launcher_exit(monkeypatch, failure):
+    """Keep both Windows transfer threads inside buffered I/O after launcher exit."""
+    import sys
+    from threading import Event
+    from unittest.mock import Mock
+    from gpu_accelerated_face_detection import _assignment_worker
+
+    release = Event()
+    reading, writing = Event(), Event()
+    premature_closes = []
+    original = KeyboardInterrupt()
+
+    def hold(pipe, operation, entered):
+        # Stall the raw call under the real buffer lock. Record a competing
+        # close instead of letting a regression deadlock the test process.
+        transfer = getattr(pipe.raw, operation)
+        close = pipe.close
+
+        def blocked(*args):
+            entered.set()
+            release.wait(10)
+            return transfer(*args)
+
+        def guarded_close():
+            if not release.is_set():
+                premature_closes.append(operation)
+                raise RuntimeError("private")
+            return close()
+
+        patch.setattr(pipe.raw, operation, blocked)
+        patch.setattr(pipe, "close", guarded_close)
+
+    with (
+        subprocess.Popen([sys.executable, "-I", "-B", "-c", "pass"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child,
+        monkeypatch.context() as patch,
+    ):
+        assert child.wait(timeout=5) == 0
+        hold(child.stdout, "readall", reading)
+        hold(child.stdin, "write", writing)
+        communicate = child.communicate
+
+        def exchange(input=None, timeout=None):
+            if input is None:
+                raise failure("private")
+            return communicate(input, timeout)
+
+        def check():
+            if child.communicate.called:
+                assert reading.wait(2) and writing.wait(2)
+                raise original
+
+        patch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+        patch.setattr(child, "communicate", Mock(side_effect=exchange))
+        try:
+            with pytest.warns(RuntimeWarning, match="worker cleanup") as warnings:
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    _assignment_worker._exchange(b"g" * 131072, check)
+            assert caught.value is original and not premature_closes
+            assert len(warnings) == 1 and "private" not in repr(warnings[0].message)
+            transfer, drain = child.communicate.call_args_list
+            assert transfer.args[0] and not drain.args and 0 < drain.kwargs["timeout"] <= 2
+        finally:
+            release.set()
+            communicate(timeout=5)
 
 
 @pytest.mark.parametrize("launcher_exited", [True, False])
