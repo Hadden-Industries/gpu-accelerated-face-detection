@@ -1,5 +1,6 @@
 """Private adapter boundary for a preverified local installation."""
 
+import errno
 import hashlib
 import math
 import struct
@@ -8,7 +9,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 from ._profile import _finite, _identifier, _validate_profile
 from .analysis import (
@@ -217,6 +218,23 @@ class _WorkerResourceLimit(Exception):
     """A created worker exhausted an unspecified Windows resource."""
 
 
+def _resource_kind(error: BaseException) -> Literal["memory", "unspecified"] | None:
+    """Classify allocation and system limits independently of the failing process."""
+    if isinstance(error, MemoryError):
+        return "memory"
+    if isinstance(error, OSError):
+        # A Windows code identifies the original failure before lossy errno translation.
+        code = getattr(error, "winerror", None)
+        if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
+            return "unspecified"
+        # Allocation, pool, working set, pagefile and commit limits.
+        if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
+            code is None and error.errno == errno.ENOMEM
+        ):
+            return "memory"
+    return None
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage,
 ) -> tuple[FailureStatus, str]:
@@ -229,8 +247,11 @@ def _failure(
         return "resource-limit", f"{stage}-launch-resource"
     if isinstance(error, _WorkerResourceLimit):
         return "resource-limit", f"{stage}-worker-resource"
-    if isinstance(error, MemoryError):
+    resource = _resource_kind(error)
+    if resource == "memory":
         return "resource-limit", f"{stage}-memory"
+    if resource == "unspecified":
+        return "resource-limit", f"{stage}-parent-resource"
     if isinstance(error, ImportError):
         return "unavailable", "runtime-unavailable"
     if isinstance(error, FileNotFoundError):

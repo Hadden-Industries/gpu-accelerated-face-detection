@@ -901,6 +901,35 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     assert sorted(face.box[0] for face in retry.observations.values()) == sorted(expected)
 
 
+@pytest.mark.parametrize("code,status,reason", [
+    (1455, "resource-limit", "analysis-memory"),
+    (None, "resource-limit", "analysis-memory"),
+    (1450, "resource-limit", "analysis-parent-resource"),
+    (5, "failed", "analysis-failed"),
+])
+def test_parent_pipe_failure(monkeypatch, code, status, reason):
+    """A transfer failure belongs to the parent after killing and draining the child."""
+    from unittest.mock import MagicMock, call
+
+    child = MagicMock()
+    error = OSError(errno.ENOMEM, "private") if code is None else OSError(0, "private", None, code)
+    child.communicate.side_effect = [error, (b"", None)]
+    launch = MagicMock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    first, second = [shifted(1052), shifted(1062)] * 2, [shifted(23), shifted(38)] * 2
+    result, encoder = three_pass(first, second, True, offsets=(0, 0))
+    launch.assert_called_once()
+    transfer, kill, drain = child.method_calls
+    assert transfer[0] == "communicate" and transfer.args[0]
+    assert (kill, drain) == (call.kill(), call.communicate())
+    assert (result.stage, result.status, result.reason) == ("analysis", status, reason)
+    assert "private" not in repr(result) and not hasattr(result, "observations") and not encoder.aligned
+    if code == 1455:
+        monkeypatch.undo()
+        retry, _ = three_pass(first, second, True, offsets=(0, 0))
+        assert sorted(face.box[0] for face in retry.observations.values()) == [1049.5, 1049.5, 1060, 1060]
+
+
 def test_worker_preserves_binary64_costs_and_tie_order():
     """A one-ULP difference breaks a tie in only one of two disjoint squares."""
     from gpu_accelerated_face_detection import _association, _assignment_worker
@@ -1729,6 +1758,61 @@ def test_verified_reference_load_failure_disables_both_operations(code, status, 
     for result in (active.analyze(REQUEST), active.reembed(reembed_request())):
         assert (result.stage, result.status, result.reason) == ("load", status, reason)
         assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize("stage", ["load", "analysis"])
+@pytest.mark.parametrize("code,status,suffix", [
+    *((code, "resource-limit", "memory") for code in (8, 14, 1451, 1452, 1453, 1454, 1455, None)),
+    (1450, "resource-limit", "parent-resource"),
+    (5, "failed", "failed"),
+    (2, "unavailable", None),
+])
+def test_parent_os_failure(stage, code, status, suffix):
+    """Both operations share verified setup, bounded failures and pixel lifetime."""
+    from gpu_accelerated_face_detection._reference import Reference
+
+    def refuse():
+        if code is None:
+            raise OSError(errno.ENOMEM, "private path")
+        error = OSError(0, "private path", None, code)
+        # A conflicting translation must never override the original Windows error.
+        error.errno = errno.ENOMEM if code in (1450, 5, 2) else errno.EINVAL
+        raise error
+
+    class Interrupted(Encoder):
+        def feature(self, crop):
+            refuse()
+
+    profile = session(Detector(), Encoder()).describe()
+    encoder = Interrupted()
+    loads = []
+
+    def load(assets):
+        loads.append(dict(assets))
+        if stage == "load":
+            refuse()
+        return Reference(profile, Detector([FACE]), encoder, lambda: None)
+
+    active = _Session(profile, assets=ASSETS, load=load)
+    assert active.describe().operations == (() if stage == "load" else profile.operations)
+    actual, expected = [], []
+    for operation, request in (("analyze", REQUEST), ("reembed", reembed_request())):
+        pixels = bytearray(request.rgb)
+        with memoryview(pixels) as rgb:
+            result = getattr(active, operation)(replace(request, rgb=rgb))
+        pixels.clear()
+        actual.append(result)
+        expected.append(analysis.AnalysisFailure(
+            operation=operation, token=request.token, profile=request.profile, photo=request.photo,
+            stage=stage, status=status, reason=f"{stage}-{suffix}" if suffix else "dependency-unavailable",
+        ))
+    assert loads == [ASSETS]
+    assert len(encoder.aligned) == (0 if stage == "load" else 2)
+    assert actual == expected
+
+    retry = session(Detector([FACE]), Encoder(*([[1, 0]] * 6)))
+    assert len(retry.analyze(REQUEST).observations) == 1
+    assert set(retry.reembed(reembed_request()).vectors) == {"first", "second"}
 
 
 @pytest.mark.parametrize("operation", ["analyze", "reembed"])

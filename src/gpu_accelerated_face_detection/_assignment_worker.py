@@ -7,18 +7,18 @@ uint64 anchor per proposal or a single failure byte. EOF ends each message.
 Only graph ordinals and costs cross the boundary.
 """
 
-import errno
 import math
 import struct
 import subprocess
 import sys
 
-from ._session import _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit
+from ._session import _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit, _resource_kind
 
 
 _INDEX = struct.Struct("<Q")
 _ROW = struct.Struct("<QQ")
 _EDGE = struct.Struct("<Qd")
+_RESOURCE_REPLIES = {"memory": b"M", "unspecified": b"R"}
 
 
 def _request(sources, matches, check):
@@ -33,20 +33,6 @@ def _request(sources, matches, check):
     return bytes(data)
 
 
-def _resource_reply(error: OSError) -> bytes | None:
-    """Use the same bounded resource signals at process creation and inside the worker."""
-    # Prefer the native code over Python's lossy errno translation.
-    code = getattr(error, "winerror", None)
-    if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
-        return b"R"
-    # Allocation, pool, working set, pagefile and commit limits.
-    if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
-        code is None and error.errno == errno.ENOMEM
-    ):
-        return b"M"
-    return None
-
-
 def _exchange(data, check):
     """Poll during pipe transfer, interpreter startup and opaque solver calls."""
     check()
@@ -57,7 +43,7 @@ def _exchange(data, check):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
     except OSError as error:
-        reply = _resource_reply(error)
+        reply = _RESOURCE_REPLIES.get(_resource_kind(error))
         if reply is None:
             raise
         if reply == b"R":
@@ -165,10 +151,8 @@ if __name__ == "__main__":
         reply = _run(sys.stdin.buffer)
     except _SolverLimit:
         reply = b"L"
-    except MemoryError:
-        reply = b"M"
-    except OSError as error:
-        reply = _resource_reply(error) or b"F"
+    except (MemoryError, OSError) as error:
+        reply = _RESOURCE_REPLIES.get(_resource_kind(error), b"F")
     except Exception:
         reply = b"F"
     sys.stdout.buffer.write(reply)
