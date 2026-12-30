@@ -168,14 +168,9 @@ class Reference:
             return None
         return _unit(raw[0].astype(np.float64))
 
-    def _observe(self, image: np.ndarray, face: Detection) -> Observation:
-        """Align at native resolution and give both views equal unit weight."""
+    def _crop(self, image: np.ndarray, face: Detection) -> np.ndarray | None:
+        """Align prechecked points on the original frame for either operation."""
         self.check()
-        if not _alignable(face.box, face.landmarks):
-            return Observation(
-                box=face.box, score=face.score, tier="unusable", vectors={},
-                missing={self.space.id: "missing-landmarks"},
-            )
         left, top, right, bottom = face.box
         points = [v for point in face.landmarks for v in point]
         # OpenCV 5.1 alignCrop indexes (0, 4+i). A flat array may bind as a column.
@@ -183,6 +178,32 @@ class Reference:
         crop = self.encoder.alignCrop(image, row)
         self.check()
         if type(crop) is not np.ndarray or crop.shape != (112, 112, 3) or crop.dtype != np.uint8:
+            return None
+        return crop
+
+    def _embedding(self, crop: np.ndarray) -> bytes | None:
+        """Give both normalized views equal weight in the published vector."""
+        # feature may consume and recycle the aligned crop's storage.
+        mirror = cv2.flip(crop, 1)
+        original = self._feature(crop)
+        vector = None
+        if original is not None:
+            flipped = self._feature(mirror)
+            if flipped is not None:
+                # Only sums of normalized views have a known rounding scale.
+                vector = _unit(original + flipped, minimum_norm=4 * math.ulp(1.))
+        return None if vector is None else vector.astype("<f4").tobytes()
+
+    def _observe(self, image: np.ndarray, face: Detection) -> Observation:
+        """Measure quality before embedding can recycle the aligned pixels."""
+        self.check()
+        if not _alignable(face.box, face.landmarks):
+            return Observation(
+                box=face.box, score=face.score, tier="unusable", vectors={},
+                missing={self.space.id: "missing-landmarks"},
+            )
+        crop = self._crop(image, face)
+        if crop is None:
             return Observation(
                 box=face.box, landmarks=face.landmarks, score=face.score, tier="unusable",
                 vectors={}, missing={self.space.id: "unaligned"},
@@ -193,19 +214,11 @@ class Reference:
             eye_distance=math.hypot(a-x, b-y), roll_degrees=math.degrees(math.atan2(b-y, a-x)),
             mean_luma=float(gray.mean()), laplacian_variance=float(cv2.Laplacian(gray, cv2.CV_64F).var()),
         )
-        # feature may consume and recycle the aligned crop's storage.
-        mirror = cv2.flip(crop, 1)
-        original = self._feature(crop)
-        vector = None
-        if original is not None:
-            flipped = self._feature(mirror)
-            if flipped is not None:
-                # Only sums of normalized views have a known rounding scale.
-                vector = _unit(original + flipped, minimum_norm=4 * math.ulp(1.))
+        vector = self._embedding(crop)
         return Observation(
             box=face.box, landmarks=face.landmarks, score=face.score, cues=cues,
             tier="uncertain" if vector is not None else "unusable",
-            vectors={} if vector is None else {self.space.id: vector.astype("<f4").tobytes()},
+            vectors={} if vector is None else {self.space.id: vector},
             missing={self.space.id: "invalid-vector"} if vector is None else {},
         )
 
@@ -231,10 +244,11 @@ class Reference:
     def reembed(self, image: np.ndarray, geometry: Geometry) -> bytes | MissingReason:
         """Embed prechecked geometry without running the detector."""
         # alignCrop reads only landmarks. The score slot is unused for stored geometry.
-        face = self._observe(image, Detection(geometry.box, geometry.landmarks, 0., 0))
-        if face.missing:
-            return face.missing[self.space.id]
-        return face.vectors[self.space.id]
+        crop = self._crop(image, Detection(geometry.box, geometry.landmarks, 0., 0))
+        if crop is None:
+            return "unaligned"
+        vector = self._embedding(crop)
+        return "invalid-vector" if vector is None else vector
 
     @_native_errors()
     def __call__(self, width: int, height: int, pixels: memoryview):

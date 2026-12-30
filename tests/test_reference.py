@@ -1,6 +1,7 @@
 """Exercise the private OpenCV reference through G1 with model-free doubles."""
 
 from dataclasses import replace
+from itertools import combinations
 import struct
 
 import cv2
@@ -250,18 +251,131 @@ def test_distinct_fp32_measurements_are_not_coincident(column, value, toward, re
     assert sum(bool(face.vectors) for face in result.observations.values()) == 1
 
 
+def three_pass(first, second, weighted, check=lambda: None):
+    """Include a half-scale global face at upright x=1056."""
+    global_row = [528, 5, 50, 50, 537.75, 19.75, 567.75, 19.75, 552.75, 29.75,
+                  542.75, 44.75, 562.75, 44.75, .875]
+    detector = Detector([global_row], first, second)
+    encoder = Encoder(*([[1, 0]] * (2 * (1 + len(first) + len(second)))))
+    result = session(detector, encoder, check=check, tiles=True, minimum_iou=.7, point_tolerance=.08,
+                     weighted=weighted, long_edge=1152).analyze(panorama(2304))
+    assert detector.calls[0][0] == (1152, 640)
+    return result, encoder
+
+
 @pytest.mark.parametrize("last,expected", [(1056, [1054]), (1062, [1053, 1062])])
 def test_three_pass_fusion_requires_every_member(last, expected):
     """At half scale the global face matches both tiles, which may disagree by 12px."""
-    global_row = [528, 5, 50, 50, 537.75, 19.75, 567.75, 19.75, 552.75, 29.75,
-                  542.75, 44.75, 562.75, 44.75, .875]
-    detector = Detector([global_row], [shifted(1050)], [shifted(last-1024)])
-    encoder = Encoder(*([[1, 0]] * 6))
-    result = session(detector, encoder, tiles=True, minimum_iou=.7, point_tolerance=.08,
-                     weighted=True, long_edge=1152).analyze(panorama(2304))
-    assert detector.calls[0][0] == (1152, 640)
+    result, encoder = three_pass([shifted(1050)], [shifted(last-1024)], True)
     assert [face.box[0] for face in result.observations.values()] == expected
     assert len(encoder.aligned) == len(expected)
+
+
+@pytest.mark.parametrize("reverse_first", [False, True])
+@pytest.mark.parametrize("reverse_second", [False, True])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("left,suppressed,fused", [
+    (1047, [1052, 1056], [1049.5, 1060]),
+    (1044, [1052, 1056], [1048, 1060]),
+    (1043, [1043, 1056, 1062], [1043, 1054, 1062]),
+    (1048, [1056, 1062], [1052, 1062]),
+])
+def test_third_pass_can_revise_an_earlier_pair(left, suppressed, fused, weighted,
+                                               reverse_first, reverse_second):
+    """1044..1047 can join 1052 only if the global detection moves to both 1062s."""
+    first = [shifted(1052), shifted(1062)]
+    second = [shifted(left-1024), shifted(38)]
+    if reverse_first:
+        first.reverse()
+    if reverse_second:
+        second.reverse()
+    result, encoder = three_pass(first, second, weighted)
+    assert result.status == "ok"
+    faces = sorted(result.observations.values(), key=lambda face: face.box)
+    expected = fused if weighted else suppressed
+    assert [face.box[0] for face in faces] == expected
+    assert [face.landmarks[0][0] for face in faces] == [x+20 for x in expected]
+    assert len(encoder.aligned) == len(expected)
+
+
+def test_joint_solver_only_receives_the_unresolved_component(monkeypatch):
+    """A second seam pair and an isolated bystander require no extra variables."""
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.milp
+    sizes = []
+
+    def record(costs, **kwargs):
+        sizes.append(len(costs))
+        return solve(costs, **kwargs)
+
+    monkeypatch.setattr(_association, "milp", record)
+    result, _ = three_pass([shifted(1052), shifted(1062), shifted(1160), shifted(200)],
+                           [shifted(23), shifted(38), shifted(136)], True)
+    assert sorted(face.box[0] for face in result.observations.values()) == [200, 1049.5, 1060, 1160]
+    assert sizes == [10]  # Five possible anchors and five compatible edges.
+
+
+@pytest.mark.parametrize("status", ["failed", "resource-limit", "cancelled"])
+def test_joint_assignment_failure_is_atomic(monkeypatch, status):
+    """A failed or interrupted solver must not publish the preliminary groups."""
+    from concurrent.futures import CancelledError
+    from gpu_accelerated_face_detection import _association
+
+    solve = _association.milp
+    called = False
+
+    def interrupt(*args, **kwargs):
+        nonlocal called
+        called = True
+        if status == "resource-limit":
+            raise MemoryError
+        result = solve(*args, **kwargs)
+        if status == "failed":
+            result.success = False
+        return result
+
+    def check():
+        if called and status == "cancelled":
+            raise CancelledError
+
+    monkeypatch.setattr(_association, "milp", interrupt)
+    result, encoder = three_pass([shifted(1052), shifted(1062)], [shifted(23), shifted(38)], True, check)
+    assert called and result.status == status and not hasattr(result, "observations")
+    assert not encoder.aligned
+
+
+@pytest.mark.parametrize("passes", [
+    ((56,), (52, 62), (47, 62)),
+    ((56,), (52, 62), (43, 62)),
+    ((56,), (52, 62), (47, 62), (46, 65)),
+    ((56, 61), (52, 62), (47, 62), (50, 58, 65)),
+    ((47, 62), (52, 62), (56,)),
+])
+def test_minimum_count_against_small_valid_subsets(passes):
+    """Independently enumerate partitions of translated 100px faces at 8px tolerance."""
+    from gpu_accelerated_face_detection._association import Detection, associate
+
+    positions = [(source, x) for source, rows in enumerate(passes) for x in rows]
+
+    def minimum(remaining):
+        if not remaining:
+            return 0
+        # All shifts up to eight also pass .7 IoU. Larger shifts fail the points.
+        best = len(remaining)
+        head, *rest = sorted(remaining)
+        for size in range(len(passes)):
+            for others in combinations(rest, size):
+                group = (head, *others)
+                sources, xs = zip(*group)
+                if len(set(sources)) == len(group) and max(xs) - min(xs) <= 8:
+                    best = min(best, 1 + minimum(remaining.difference(group)))
+        return best
+
+    settings = analysis.ReferenceSettings(tiles=True, minimum_iou=.7, point_tolerance=.08)
+    faces = [Detection((x, 10, x+100, 110), tuple(zip(shifted(x)[4:14:2], shifted(x)[5:14:2])),
+                       .875, source) for source, x in positions]
+    assert len(list(associate(faces, settings, lambda: None))) == minimum(set(positions))
 
 
 @pytest.mark.parametrize("column", [4, 10])
@@ -465,7 +579,7 @@ def test_flip_survives_recycled_crop_and_feature_storage():
 @pytest.mark.parametrize("operation,method", [
     ("analyze", "resize"), ("analyze", "setInputSize"), ("analyze", "detect"),
     ("analyze", "cvtColor"), ("analyze", "feature"), ("reembed", "cvtColor"),
-    ("reembed", "alignCrop"), ("reembed", "Laplacian"), ("reembed", "flip"),
+    ("reembed", "alignCrop"), ("analyze", "Laplacian"), ("reembed", "flip"),
     ("reembed", "feature"),
 ])
 @pytest.mark.parametrize("code,status", [(cv2.Error.StsNoMem, "resource-limit"), (cv2.Error.StsError, "failed")])
@@ -488,6 +602,34 @@ def test_native_errors_are_bounded(monkeypatch, operation, method, code, status)
     assert "private" not in repr(result)
 
 
+def test_reembed_needs_no_quality_measurements(monkeypatch):
+    """A failed sharpness provider must not prevent compatible embeddings."""
+    def unavailable(*args):
+        raise MemoryError
+
+    monkeypatch.setattr(cv2, "Laplacian", unavailable)
+    encoder = Encoder(*([[1, 0]] * 4))
+    result = session(Detector(), encoder).reembed(reembed_request())
+    assert result.status == "ok"
+    assert result.vectors == {key: {"xy": struct.pack("<ff", 1, 0)} for key in ("first", "second")}
+    assert len(encoder.edges) == 4
+
+
+def test_reembed_cancellation_after_first_feature():
+    """Abort both the mirror and later geometry without publishing a prefix."""
+    from concurrent.futures import CancelledError
+
+    encoder = Encoder([1, 0])
+
+    def check():
+        if encoder.edges:
+            raise CancelledError
+
+    result = session(Detector(), encoder, check=check).reembed(reembed_request())
+    assert result.status == "cancelled" and not hasattr(result, "vectors")
+    assert len(encoder.edges) == len(encoder.aligned) == 1
+
+
 @pytest.mark.parametrize("eligible", [None, 0, 2])
 def test_reembed_converts_once_only_if_needed(monkeypatch, eligible):
     request = reembed_request()
@@ -498,6 +640,7 @@ def test_reembed_converts_once_only_if_needed(monkeypatch, eligible):
     convert = cv2.cvtColor
 
     def count(image, code):
+        assert code != cv2.COLOR_BGR2GRAY
         if code == cv2.COLOR_RGB2BGR:
             conversions.append(image.shape)
             if not eligible:
@@ -572,6 +715,9 @@ def test_unusable_crop_preserves_detection_without_inference():
     assert result.status == "ok" and not encoder.edges
     face, = result.observations.values()
     assert face.missing == {"xy": "unaligned"} and face.box == (10, 5, 100, 105)
+    stored = session(Detector(), encoder).reembed(reembed_request())
+    assert stored.missing == {key: {"xy": "unaligned"} for key in ("first", "second")}
+    assert not stored.vectors and not encoder.edges
 
 
 def test_failed_original_never_needs_flip():

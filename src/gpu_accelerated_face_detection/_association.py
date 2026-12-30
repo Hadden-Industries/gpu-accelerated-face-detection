@@ -1,12 +1,14 @@
 """Native window traversal and cross-pass association in upright coordinates."""
 
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import combinations, groupby, product
 import math
 
+from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import min_weight_full_bipartite_matching
+from scipy.sparse.csgraph import connected_components, min_weight_full_bipartite_matching
 
 from .analysis import ReferenceSettings
 
@@ -135,10 +137,103 @@ def _assign_pass(indices, groups, matches, check):
             if column < len(targets)}
 
 
+def _components(matches, check):
+    """Split the sparse compatibility graph before considering any reassignment."""
+    columns, offsets = [], [0]
+    for neighbours in matches:
+        check()
+        columns.extend(neighbours)
+        offsets.append(len(columns))
+    graph = csr_array(([1] * len(columns), columns, offsets), shape=(len(matches), len(matches)))
+    check()
+    _, labels = connected_components(graph, directed=False)
+    parts = defaultdict(list)
+    for index, label in enumerate(labels):
+        check()
+        parts[label].append(index)
+    return parts.values()
+
+
+def _joint_groups(indices, faces, matches, check):
+    """Minimise complete-link groups in one unresolved multi-pass component.
+
+    A binary variable assigns a member to itself or an earlier compatible
+    anchor. Opening one anchor costs more than all possible displacement
+    savings, so distance breaks ties only among minimum-count solutions.
+    """
+    scale = max(max(matches[i].values(), default=0.) for i in indices) or 1.
+    costs, pairs = [], []
+    candidates = {i: defaultdict(list) for i in indices}
+    diagonal = {}
+    values, columns, offsets = [], [], [0]
+    lower, upper = [], []
+
+    def constraint(terms, lo, hi):
+        """Append one sparse row without allocating a dense constraint matrix."""
+        for column, coefficient in terms:
+            columns.append(column)
+            values.append(coefficient)
+        offsets.append(len(values))
+        lower.append(lo)
+        upper.append(hi)
+
+    for member in indices:
+        check()
+        diagonal[member] = len(pairs)
+        pairs.append((member, member))
+        costs.append(len(indices) + 1.)
+        for anchor in sorted(matches[member]):
+            check()
+            candidates[anchor][faces[member].source].append((member, len(pairs)))
+            pairs.append((anchor, member))
+            costs.append(matches[member][anchor] / scale)
+        constraint(((j, 1) for j in range(diagonal[member], len(pairs))), 1, 1)
+
+    for anchor, sources in candidates.items():
+        check()
+        # Every represented pass needs an open anchor and has one slot.
+        for members in sources.values():
+            constraint([(diagonal[anchor], -1), *((j, 1) for _, j in members)], -math.inf, 0)
+        # Sources were inserted in pass order, so j's prior edges decide
+        # whether these peers can share an anchor.
+        for earlier, later in combinations(sources.values(), 2):
+            for (i, u), (j, v) in product(earlier, later):
+                check()
+                if i not in matches[j]:
+                    constraint(((u, 1), (v, 1)), -math.inf, 1)
+
+    matrix = csr_array((values, columns, offsets), shape=(len(lower), len(costs)))
+    check()
+    result = milp(costs, integrality=1, bounds=Bounds(0, 1),
+                  constraints=LinearConstraint(matrix, lower, upper), options={"mip_rel_gap": 0.})
+    check()
+    if not result.success:
+        raise ValueError
+    groups = {}
+    assigned = set()
+    for (anchor, member), value in zip(pairs, result.x, strict=True):
+        check()
+        # Allow numerical residue only at a binary endpoint. Independently
+        # verify exact coverage and compatibility before publishing any row.
+        if abs(value) <= 1e-6:
+            continue
+        if not math.isclose(value, 1., abs_tol=1e-6) or member in assigned:
+            raise ValueError
+        if anchor == member:
+            groups[anchor] = []
+        if anchor not in groups or any(i not in matches[member] for i in groups[anchor]):
+            raise ValueError
+        groups[anchor].append(member)
+        assigned.add(member)
+    if len(assigned) != len(indices):
+        raise ValueError
+    return groups
+
+
 def associate(
     proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
 ) -> Iterator[Detection]:
-    """Assign each pass jointly against groups from preceding passes.
+    """Keep the canonical pass assignment when optimal, revising local conflicts.
 
     Canonical order resolves ties independently of detector row order. Keep
     proposals and sparse compatibility edges, never images or a dense matrix.
@@ -151,13 +246,34 @@ def associate(
     ))
     matches = _prior_matches(faces, settings, check)
     groups = {}
+    pass_count = 0
     for _, batch in groupby(range(len(faces)), key=lambda index: faces[index].source):
+        pass_count += 1
         indices = list(batch)
         assignment = _assign_pass(indices, groups, matches, check)
         for index in indices:
             check()
             groups.setdefault(assignment.get(index, index), []).append(index)
-            matches[index].clear()
-    for group in groups.values():
+    if pass_count > 2 and len(groups) > 2:
+        for part in _components(matches, check):
+            check()
+            counts = Counter(faces[i].source for i in part)
+            # Two passes already have a maximum matching. For more passes,
+            # a group fits one per source. A clique would already have
+            # collapsed to one group, so two groups cannot improve either.
+            if len(counts) <= 2:
+                continue
+            anchors = [i for i in part if i in groups]
+            if len(anchors) <= max(2, max(counts.values())):
+                continue
+            revised = _joint_groups(part, faces, matches, check)
+            if len(revised) > len(anchors):
+                raise ValueError  # The preliminary grouping is a feasible bound.
+            if len(revised) < len(anchors):
+                for anchor in anchors:
+                    del groups[anchor]
+                groups.update(revised)
+    del matches  # Release the graph before yielding to the encoder.
+    for anchor in sorted(groups):
         check()
-        yield _merge([faces[index] for index in group], settings.weighted)
+        yield _merge([faces[index] for index in groups[anchor]], settings.weighted)
