@@ -1,6 +1,7 @@
 """Exercise the private OpenCV reference through G1 with model-free doubles."""
 
 from dataclasses import replace
+import errno
 from fractions import Fraction
 from itertools import combinations, product
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -728,25 +730,42 @@ def three_pass(first, second, weighted, check=lambda: None, *, offsets=(0,)):
     return result, encoder
 
 
-@pytest.mark.parametrize("solver", ["max_weight_matching", "milp"])
-def test_cancel_active_assignment(monkeypatch, solver):
-    """Block inside the installed solver boundary until the real caller cancels it."""
+@pytest.mark.parametrize("phase", ["before-read", "max_weight_matching", "milp"])
+def test_cancel_active_assignment(monkeypatch, phase):
+    """Cancel an unread graph or a dispatched solver before the child's failsafe."""
     from concurrent.futures import CancelledError
     import ctypes
     from ctypes import wintypes
 
-    if solver == "milp":
+    if phase == "milp":
         # Two copies of the conflict that requires reassignment to 1062.
         first = [shifted(1052), shifted(1062)] * 2
         second = [shifted(23), shifted(38)] * 2
         offsets = (0, 0)
+    elif phase == "before-read":
+        # A dense graph with over 64 KiB of edges alone.
+        first = [shifted(1050+i/32) for i in range(80)]
+        second = [shifted(26+i/32) for i in range(80)]
+        offsets = ()
     else:
         first = [shifted(1050+i/8) for i in range(25)]
         second = [shifted(26+i/8) for i in range(25)]
         offsets = ()
 
     children = []
-    launch = subprocess.Popen
+    pending_write = False
+
+    class ObservedProcess(subprocess.Popen):
+        """Require a real timed transfer attempt before cancelling the unread graph."""
+
+        def communicate(self, input=None, timeout=None):
+            nonlocal pending_write
+            try:
+                return super().communicate(input, timeout)
+            except subprocess.TimeoutExpired:
+                if input and len(input) > 65536 and not self.stdin.closed:
+                    pending_write = True
+                raise
 
     def observe(args, **kwargs):
         # The marker identifies the process actually running the solver,
@@ -754,29 +773,34 @@ def test_cancel_active_assignment(monkeypatch, solver):
         script = """
 import os, runpy, sys, threading
 from pathlib import Path
-from gpu_accelerated_face_detection import _association as association
 def blocked(*args, **kwargs):
     marker = Path(sys.argv[2])
     marker.with_suffix(".tmp").write_text(str(os.getpid()))
     marker.with_suffix(".tmp").rename(marker)
     threading.Event().wait(15)  # Fail safely if the parent stops checking.
+    marker.with_suffix(".expired").touch()
     raise AssertionError
+if sys.argv[3] == 'before-read':
+    blocked()
+from gpu_accelerated_face_detection import _association as association
 setattr(association if sys.argv[3] == 'milp' else association.nx, sys.argv[3], blocked)
 runpy.run_module(sys.argv[1], run_name="__main__")
 """
-        child = launch([*args[:-2], "-c", script, args[-1], str(marker), solver], **kwargs)
+        child = ObservedProcess([*args[:-2], "-c", script, args[-1], str(marker), phase], **kwargs)
         children.append(child)
         return child
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = wintypes.HANDLE
     handle = None
+    cancelled_at = None
 
     def check():
-        nonlocal handle
-        if marker.exists():
+        nonlocal handle, cancelled_at
+        if (phase != "before-read" or pending_write) and marker.exists():
             handle = wintypes.HANDLE(kernel.OpenProcess(0x100000, False, int(marker.read_text())))
             assert handle and kernel.WaitForSingleObject(handle, 0) == 258  # Still active.
+            cancelled_at = monotonic()
             raise CancelledError
 
     with TemporaryDirectory() as directory, monkeypatch.context() as patch:
@@ -785,9 +809,15 @@ runpy.run_module(sys.argv[1], run_name="__main__")
         try:
             result, encoder = three_pass(first, second, True, check, offsets=offsets)
             assert handle and kernel.WaitForSingleObject(handle, 2000) == 0
+            assert monotonic() - cancelled_at < 2
+            assert not marker.with_suffix(".expired").exists()
         finally:
             if handle:
-                kernel.CloseHandle(handle)
+                try:
+                    # Keep scratch alive through natural expiry even on assertion failure.
+                    assert kernel.WaitForSingleObject(handle, 20000) == 0
+                finally:
+                    kernel.CloseHandle(handle)
         assert result.status == "cancelled" and not hasattr(result, "observations")
         assert not encoder.aligned
         child, = children
@@ -796,7 +826,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
 
     retry, _ = three_pass(first, second, True, offsets=offsets)
     assert retry.status == "ok", retry
-    expected = [1049.5, 1060] * 2 if offsets else [1050+i/8 for i in range(25)]
+    expected = [1049.5, 1060] * 2 if offsets else [row[0] for row in first]
     assert sorted(face.box[0] for face in retry.observations.values()) == sorted(expected)
 
 
@@ -833,6 +863,26 @@ def test_invalid_worker_reply_is_atomic(monkeypatch, reply, status, reason):
     from gpu_accelerated_face_detection import _assignment_worker
 
     monkeypatch.setattr(_assignment_worker, "_exchange", lambda *_: reply)
+    result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
+                                 [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+    assert (result.status, result.reason) == (status, reason)
+    assert not hasattr(result, "observations") and not encoder.aligned
+
+
+@pytest.mark.parametrize("error,status,reason", [
+    (OSError(errno.ENOMEM, "private"), "resource-limit", "analysis-memory"),
+    *((OSError(0, "private", None, code), "resource-limit", "analysis-memory")
+      for code in (8, 14, 1451, 1452, 1453, 1454, 1455)),
+    (OSError(0, "private", None, 1450), "resource-limit", "analysis-launch-resource"),
+    (OSError(0, "private", None, 2), "unavailable", "dependency-unavailable"),
+    (OSError(0, "private", None, 5), "failed", "analysis-failed"),
+])
+def test_assignment_launch_failure(monkeypatch, error, status, reason):
+    """Inject process creation failure without exhausting the machine's resources."""
+    def refuse(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
     result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
                                  [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
     assert (result.status, result.reason) == (status, reason)

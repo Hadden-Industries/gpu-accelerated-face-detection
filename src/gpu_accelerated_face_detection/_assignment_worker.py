@@ -7,12 +7,13 @@ uint64 anchor per proposal or a single failure byte. EOF ends each message.
 Only graph ordinals and costs cross the boundary.
 """
 
+import errno
 import math
 import struct
 import subprocess
 import sys
 
-from ._session import _SolverLimit
+from ._session import _LaunchResourceLimit, _SolverLimit
 
 
 _INDEX = struct.Struct("<Q")
@@ -35,11 +36,24 @@ def _request(sources, matches, check):
 def _exchange(data, check):
     """Poll during pipe transfer, interpreter startup and opaque solver calls."""
     check()
-    with subprocess.Popen(
-        [sys.executable, "-I", "-B", "-m", "gpu_accelerated_face_detection._assignment_worker"],
-        close_fds=True, shell=False, creationflags=subprocess.CREATE_NO_WINDOW,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as child:
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-m", "gpu_accelerated_face_detection._assignment_worker"],
+            close_fds=True, shell=False, creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError as error:
+        # Prefer the native code over Python's lossy errno translation.
+        code = getattr(error, "winerror", None)
+        if code == 1450:  # ERROR_NO_SYSTEM_RESOURCES does not identify the resource.
+            raise _LaunchResourceLimit from None
+        # Allocation, pool, working set, pagefile and commit limits.
+        if code in (8, 14, 1451, 1452, 1453, 1454, 1455) or (
+            code is None and error.errno == errno.ENOMEM
+        ):
+            raise MemoryError from None
+        raise
+    with child:
         try:
             while True:
                 check()

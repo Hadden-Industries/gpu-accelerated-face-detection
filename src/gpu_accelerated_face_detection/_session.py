@@ -209,6 +209,10 @@ class _SolverLimit(Exception):
     """The solver exhausted its search or representation capacity."""
 
 
+class _LaunchResourceLimit(Exception):
+    """Windows lacked resources to launch a worker without specifying memory."""
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage,
 ) -> tuple[FailureStatus, str]:
@@ -217,6 +221,8 @@ def _failure(
         return "cancelled", f"{stage}-cancelled"
     if isinstance(error, _SolverLimit):
         return "resource-limit", f"{stage}-solver-limit"
+    if isinstance(error, _LaunchResourceLimit):
+        return "resource-limit", f"{stage}-launch-resource"
     if isinstance(error, MemoryError):
         return "resource-limit", f"{stage}-memory"
     if isinstance(error, ImportError):
