@@ -1,6 +1,7 @@
 """Native window traversal and cross-pass association in upright coordinates."""
 
-from collections import Counter, OrderedDict, defaultdict
+from bisect import bisect_left
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from fractions import Fraction
@@ -93,6 +94,53 @@ def _distance(a: Detection, b: Detection) -> float:
     return math.fsum(terms)
 
 
+class _ActiveIntervals:
+    """Index live y intervals by exact top and canonical proposal index."""
+
+    def __init__(self, envelopes):
+        self.order = sorted((box[1], i) for i, box in enumerate(envelopes))
+        self.base = 1 << (len(envelopes)-1).bit_length()
+        self.nodes = [()] * (2*self.base)
+        self.leaves = [0] * len(envelopes)
+        for node, (_, index) in enumerate(self.order, self.base):
+            self.leaves[index] = node
+
+    def update(self, index, endpoint=None):
+        """Insert a (bottom, source) endpoint or remove an expired interval."""
+        node = self.leaves[index]
+        self.nodes[node] = () if endpoint is None else (endpoint,)
+        while node > 1:
+            node //= 2
+            children = self.nodes[2*node] + self.nodes[2*node+1]
+            # A query excludes exactly one source. The two highest bottoms
+            # from distinct sources therefore suffice, including at ties.
+            best = ()
+            for record in sorted(children, reverse=True):
+                if not best:
+                    best = (record,)
+                elif record[1] != best[0][1]:
+                    best += (record,)
+                    break
+            self.nodes[node] = best
+
+    def overlapping(self, top, bottom, source):
+        """Yield other sources whose live intervals overlap the open query."""
+        stop = bisect_left(self.order, (bottom,))
+        pending = [(1, 0, self.base)]
+        while pending:
+            node, start, end = pending.pop()
+            if start >= stop:
+                continue
+            if not any(peer != source and high > top for high, peer in self.nodes[node]):
+                continue
+            if node >= self.base:
+                yield self.order[start][1]
+            else:
+                middle = (start+end)//2
+                pending.append((2*node+1, middle, end))
+                pending.append((2*node, start, middle))
+
+
 def _prior_matches(faces, settings, check):
     """Sweep once, indexing compatible edges by the later pass's proposal."""
     # Profile limits are declared decimals. Detector measurements are binary.
@@ -110,34 +158,25 @@ def _prior_matches(faces, settings, check):
             left, top = min(left, x0), min(top, y0)
             right, bottom = max(right, x1), max(bottom, y1)
         envelopes.append((left, top, right, bottom))
-    # Expire each envelope once. Ordered buckets let us skip an entire
-    # pass and iterate surviving peers in sweep order even after deletions.
+    # Expire each envelope once. Outside the boundary path of the y prefix,
+    # every subtree we descend contains a cross-pass overlap. This uses
+    # linear index space and O((n + overlaps) log n) sweep work.
     expiry = []
-    active = OrderedDict()
+    active = _ActiveIntervals(envelopes)
     for index in sorted(range(len(faces)), key=lambda i: envelopes[i][0]):
         check()
         left, top, right, bottom = envelopes[index]
         while expiry and expiry[0][0] <= left:
             check()
             _, expired = heappop(expiry)
-            source = faces[expired].source
-            del active[source][expired]
-            if not active[source]:
-                del active[source]
+            active.update(expired)
         source = faces[index].source
-        for peer, bucket in active.items():
-            if peer == source:
-                continue
-            for other in bucket:
-                check()
-                if envelopes[other][3] <= top or bottom <= envelopes[other][1]:
-                    continue
-                if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
-                    earlier, later = sorted((index, other))
-                    matches[later][earlier] = _distance(faces[index], faces[other])
-        if source not in active:
-            active[source] = OrderedDict()
-        active[source][index] = None
+        for other in active.overlapping(top, bottom, source):
+            check()
+            if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
+                earlier, later = sorted((index, other))
+                matches[later][earlier] = _distance(faces[index], faces[other])
+        active.update(index, (bottom, source))
         heappush(expiry, (right, index))
     return matches
 

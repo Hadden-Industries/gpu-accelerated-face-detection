@@ -1203,6 +1203,98 @@ def test_mixed_tile_sweeps_only_cross_pass_candidates(monkeypatch, overlap, comp
     assert (same, cross) == (0, 1000 if overlap else 0)
 
 
+@pytest.mark.parametrize("layout", ["horizontal", "vertical", "checkerboard", "shared"])
+def test_disjoint_tile_search_work(layout):
+    """Doubling proposals in disjoint bands or checkerboards must avoid a pairwise scan."""
+    from gpu_accelerated_face_detection._association import Detection, _prior_matches
+
+    comparisons = 0
+
+    class Coordinate(Fraction):
+        # Count actual endpoint comparisons, including rejects before _compatible.
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+        def __le__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__le__(other)
+
+        def __gt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    def proposal(source, x, y):
+        box = tuple(map(Coordinate, (x, y, x+1, y+1)))
+        return Detection(box, ((x, y),)*5, .5, source)
+
+    def work(n):
+        nonlocal comparisons
+        if layout in ("horizontal", "vertical"):
+            offset = (2, 0) if layout == "horizontal" else (0, 2)
+            a, b = [proposal(1, 0, 0)]*n, [proposal(2, *offset)]*n
+        else:
+            a = [proposal(1, 0, 0), proposal(1, 2, 2)]*(n//2)
+            b = [proposal(2, 0, 2), proposal(2, 2, 0)]*(n//2)
+            if layout == "shared":
+                a.append(proposal(1, 4, 1))
+                b.append(proposal(2, 4, 1))
+        faces = sorted(a+b, key=lambda face: (face.source, face.box))
+        settings = analysis.ReferenceSettings(tiles=True, minimum_iou=.7, point_tolerance=.08)
+        comparisons = 0
+        matches = _prior_matches(faces, settings, lambda: None)
+        assert [(i, peers) for i, peers in enumerate(matches) if peers] == (
+            [(2*n+1, {n: 0.})] if layout == "shared" else []
+        )
+        return comparisons
+
+    # Allow logarithmic index overhead, but distinguish quadratic growth (~4x).
+    assert work(128) < 3 * work(64)
+
+
+def test_sweep_matches_exhaustive_geometry(monkeypatch):
+    """Exercise exact cell overlap, strict contact, expiration and repeated sources."""
+    from gpu_accelerated_face_detection import _association
+
+    settings = analysis.ReferenceSettings(tiles=True, minimum_iou=.7, point_tolerance=.08)
+    step = Fraction(1, 2**60)
+
+    def proposal(source, x, y, complete):
+        box = (x, y, x+step, y+step)
+        cells = tuple((v-step, v+step) for v in (x, y, step, step))
+        return _association.Detection(box, ((x, y),)*5 if complete else None, .5, source, cells)
+
+    faces = [proposal(source, 1+x*step, 1+y*step, complete)
+             for source, complete in enumerate((True, False, True))
+             for x, y in ((0, 0), (0, 1), (0, 2), (1, 0), (2, 1), (4, 4))]
+    compatible = _association._compatible
+    expected = [{} for _ in faces]
+    candidates = []
+    for i, j in combinations(range(len(faces)), 2):
+        a, b = faces[i], faces[j]
+        if a.source != b.source and all(abs(u-v) < 2*step for u, v in zip(a.box[:2], b.box[:2])):
+            candidates.append((i, j))
+        if compatible(a, b, Fraction(7, 10), Fraction(2, 25)):
+            expected[j][i] = _association._distance(a, b)
+
+    visited = []
+
+    def compare(a, b, *limits):
+        visited.append(tuple(sorted((faces.index(a), faces.index(b)))))
+        return compatible(a, b, *limits)
+
+    monkeypatch.setattr(_association, "_compatible", compare)
+    assert _association._prior_matches(faces, settings, lambda: None) == expected
+    assert sorted(visited) == candidates
+    two_passes = [face for face in faces if face.source < 2]
+    original = list(_association.associate(two_passes, settings, lambda: None))
+    shuffled = two_passes[::2] + two_passes[1::2]
+    assert list(_association.associate(shuffled, settings, lambda: None)) == original
+
+
 def test_cancel_during_cross_pass_sweep(monkeypatch):
     """Honor cancellation between live peers before any crop is encoded."""
     from concurrent.futures import CancelledError
