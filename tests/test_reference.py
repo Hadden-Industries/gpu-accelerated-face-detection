@@ -1352,6 +1352,86 @@ def test_mixed_tile_sweeps_only_cross_pass_candidates(monkeypatch, overlap, comp
     assert (same, cross) == (0, 1000 if overlap else 0)
 
 
+def interval_visits(monkeypatch, expected):
+    """Observe peers before any filtering and stop a quadratic regression early."""
+    from gpu_accelerated_face_detection import _association
+
+    visits = []
+    overlapping = _association._ActiveIntervals.overlapping
+
+    def observe(*args):
+        for peer in overlapping(*args):
+            visits.append(peer)
+            if len(visits) > expected:
+                pytest.fail(f"Interval search visited more than {expected} peers")
+            yield peer
+
+    monkeypatch.setattr(_association._ActiveIntervals, "overlapping", observe)
+    return visits
+
+
+@pytest.mark.parametrize("vertical,reverse", list(product([False, True], repeat=2)))
+@pytest.mark.parametrize("missing", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("gap", [0, 2**-17])
+def test_fp32_tile_bands(monkeypatch, vertical, reverse, missing, gap):
+    """Touching or disjoint boxes must not visit peers even inside an FP32 half-step."""
+    visits = interval_visits(monkeypatch, 1)
+    n = 1000 if gap and not (vertical or reverse or any(missing)) else 4
+    tiles = []
+    bands = [(1000, 100-gap), (1100, 100)]
+    if reverse:
+        bands.reverse()
+    for x, (y, h), absent in zip((1050, 26), bands, missing):
+        row = shifted(x)
+        row[1], row[3] = y, h
+        row[5:14:2] = [y+20, y+20, y+50, y+80, y+80]
+        # A real seam match elsewhere must survive either row order. The
+        # two local FP32 x coordinates round differently after translation.
+        seam = shifted(x+.1)
+        if absent:
+            row[4] = seam[4] = math.nan
+        rows = [orient(row, vertical)] * n + [orient(seam, vertical)]
+        tiles.append(rows[::-1] if reverse else rows)
+
+    width, height = (1280, 2304) if vertical else (2304, 1280)
+    request = replace(REQUEST, width=width, height=height, rgb=bytes(width*height*3))
+    encoder = Encoder(*([[1, 0]] * (4*n+2)))
+    result = session(Detector([], *tiles), encoder, tiles=True, minimum_iou=.7,
+                     point_tolerance=.08).analyze(request)
+    assert result.status == "ok", result
+    faces = list(result.observations.values())
+    assert len(visits) == 1 and len(faces) == 2*n+1
+    axis = int(not vertical)
+    for (y, h), absent in zip(bands, missing):
+        band = [face for face in faces if face.box[axis::2] == (y, y+h)]
+        assert len(band) == n and all(bool(face.vectors) != absent for face in band)
+    match, = [face for face in faces if face.box[axis] == 10]
+    assert bool(match.vectors) != all(missing)
+
+
+def test_fp32_mixed_checkerboard(monkeypatch):
+    """Interleave complete and incomplete rows at touching corners of native tiles."""
+    interval_visits(monkeypatch, 0)
+    tiles = []
+    for x, heights in [(1050, (1000, 1100)), (26, (1100, 1000))]:
+        rows = []
+        for left, top in zip((x, x+100), heights):
+            row = shifted(left)
+            row[1] = top
+            row[5:14:2] = [top+20, top+20, top+50, top+80, top+80]
+            rows.extend([row, [*row[:4], *([math.nan] * 10), .5]])
+        # Nominal boxes coincide almost entirely, but the adjacent FP32 y
+        # positions share only a midpoint. One row lacks points.
+        near = shifted(x)
+        if x == 26:
+            near[1], near[4] = 10+2**-20, math.nan
+        tiles.append(rows*8 + [near])
+    result = tiled(*tiles)
+    assert result.status == "ok", result
+    assert len(result.observations) == 66
+    assert sum(bool(face.vectors) for face in result.observations.values()) == 33
+
+
 @pytest.mark.parametrize("layout", ["horizontal", "vertical", "checkerboard", "shared"])
 def test_disjoint_tile_search_work(layout):
     """Doubling proposals in disjoint bands or checkerboards must avoid a pairwise scan."""
@@ -1419,12 +1499,18 @@ def test_sweep_matches_exhaustive_geometry(monkeypatch):
     faces = [proposal(source, 1+x*step, 1+y*step, complete)
              for source, complete in enumerate((True, False, True))
              for x, y in ((0, 0), (0, 1), (0, 2), (1, 0), (2, 1), (4, 4))]
+    faces.extend(replace(proposal(3, 1, 1, complete), intervals=()) for complete in (False, True))
     compatible = _association._compatible
     expected = [{} for _ in faces]
     candidates = []
     for i, j in combinations(range(len(faces)), 2):
         a, b = faces[i], faces[j]
-        if a.source != b.source and all(abs(u-v) < 2*step for u, v in zip(a.box[:2], b.box[:2])):
+        # Complete boxes have side step. Only a missing landmark makes the
+        # wider position cells (side 2*step) relevant to compatibility.
+        side = step
+        if a.landmarks is None or b.landmarks is None:
+            side = 2*step if a.intervals and b.intervals else 0
+        if a.source != b.source and all(abs(u-v) < side for u, v in zip(a.box[:2], b.box[:2])):
             candidates.append((i, j))
         if compatible(a, b, Fraction(7, 10), Fraction(2, 25)):
             expected[j][i] = _association._distance(a, b)
@@ -1435,16 +1521,20 @@ def test_sweep_matches_exhaustive_geometry(monkeypatch):
         visited.append(tuple(sorted((faces.index(a), faces.index(b)))))
         return compatible(a, b, *limits)
 
-    monkeypatch.setattr(_association, "_compatible", compare)
-    assert _association._prior_matches(faces, settings, lambda: None) == expected
+    with monkeypatch.context() as patch:
+        patch.setattr(_association, "_compatible", compare)
+        peers = interval_visits(patch, len(candidates))
+        assert _association._prior_matches(faces, settings, lambda: None) == expected
     assert sorted(visited) == candidates
+    assert len(peers) == len(candidates)
     two_passes = [face for face in faces if face.source < 2]
     original = list(_association.associate(two_passes, settings, lambda: None))
     shuffled = two_passes[::2] + two_passes[1::2]
     assert list(_association.associate(shuffled, settings, lambda: None)) == original
 
 
-def test_cancel_during_cross_pass_sweep(monkeypatch):
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_cancel_during_cross_pass_sweep(monkeypatch, incomplete):
     """Honor cancellation between live peers before any crop is encoded."""
     from concurrent.futures import CancelledError
     from gpu_accelerated_face_detection import _association
@@ -1462,7 +1552,11 @@ def test_cancel_during_cross_pass_sweep(monkeypatch):
             raise CancelledError
 
     monkeypatch.setattr(_association, "_compatible", compare)
-    detector = Detector([], [shifted(1050), shifted(1051)], [shifted(28)])
+    second = shifted(28)
+    if incomplete:
+        second[4] = math.nan
+    first = [shifted(1052), shifted(1052)] if incomplete else [shifted(1050), shifted(1051)]
+    detector = Detector([], first, [second])
     encoder = Encoder()
     caller = session(detector, encoder, check, tiles=True, minimum_iou=.7, point_tolerance=.08)
     result = caller.analyze(panorama(2304))

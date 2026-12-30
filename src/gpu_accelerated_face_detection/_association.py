@@ -97,13 +97,11 @@ def _distance(a: Detection, b: Detection) -> float:
 class _ActiveIntervals:
     """Index live y intervals by exact top and canonical proposal index."""
 
-    def __init__(self, envelopes):
-        self.order = sorted((box[1], i) for i, box in enumerate(envelopes))
-        self.base = 1 << (len(envelopes)-1).bit_length()
+    def __init__(self, regions):
+        self.order = sorted((box[1], i) for i, box in regions.items())
+        self.base = 1 << (len(regions)-1).bit_length()
         self.nodes = [()] * (2*self.base)
-        self.leaves = [0] * len(envelopes)
-        for node, (_, index) in enumerate(self.order, self.base):
-            self.leaves[index] = node
+        self.leaves = {index: node for node, (_, index) in enumerate(self.order, self.base)}
 
     def update(self, index, endpoint=None):
         """Insert a (bottom, source) endpoint or remove an expired interval."""
@@ -141,43 +139,78 @@ class _ActiveIntervals:
                 pending.append((2*node, start, middle))
 
 
+def _overlapping_pairs(faces, regions, check, *, required):
+    """Yield cross-pass overlaps with at least one member of the required subset."""
+    if not required:
+        return
+    # Subsets preserve canonical source order.
+    first, last = next(iter(regions)), next(reversed(regions))
+    if faces[first].source == faces[last].source:
+        return
+    # Expire each region once. Outside the boundary path of the y prefix,
+    # every subtree we descend contains a cross-pass overlap. This uses
+    # linear index space and O((n + overlaps) log n) sweep work.
+    expiry = []
+    active = _ActiveIntervals(required)
+    # In the cell sweep complete rows can only pair with incomplete rows.
+    # Keep them out of each other's queries even when all cells coincide.
+    pools = (active,)
+    if len(required) < len(regions):
+        others = {i: box for i, box in regions.items() if i not in required}
+        pools += (_ActiveIntervals(others),)
+
+    for index in sorted(regions, key=lambda i: regions[i][0]):
+        check()
+        left, top, right, bottom = regions[index]
+        while expiry and expiry[0][0] <= left:
+            check()
+            _, expired, owner = heappop(expiry)
+            owner.update(expired)
+        source = faces[index].source
+        target = active if index in required else pools[1]
+        queries = pools if target is active else (active,)
+        for peers in queries:
+            for other in peers.overlapping(top, bottom, source):
+                check()
+                yield index, other
+        target.update(index, (bottom, source))
+        heappush(expiry, (right, index, target))
+
+
+def _candidates(faces, check):
+    """Search nominal boxes for positive IoU and independent cells for missing points."""
+    boxes = {}
+    needs_cells = False
+    for i, face in enumerate(faces):
+        check()
+        if face.landmarks is not None:
+            boxes[i] = face.box
+        elif face.intervals:
+            needs_cells = True
+    yield from _overlapping_pairs(faces, boxes, check, required=boxes)
+    if needs_cells:
+        positions = {}
+        incomplete = {}
+        for i, face in enumerate(faces):
+            check()
+            if face.intervals:
+                (x0, x1), (y0, y1) = face.intervals[:2]
+                positions[i] = (x0, y0, x1, y1)
+                if face.landmarks is None:
+                    incomplete[i] = positions[i]
+        yield from _overlapping_pairs(faces, positions, check, required=incomplete)
+
+
 def _prior_matches(faces, settings, check):
-    """Sweep once, indexing compatible edges by the later pass's proposal."""
+    """Index compatible edges by the later pass's proposal."""
     # Profile limits are declared decimals. Detector measurements are binary.
     minimum_iou = Fraction(str(settings.minimum_iou))
     point_tolerance = Fraction(str(settings.point_tolerance))
     matches = [{} for _ in faces]
-    # Either peer may lack points. Keep both the nominal box and its
-    # position cells searchable, even if a cell is wider than the box.
-    envelopes = []
-    for face in faces:
-        check()
-        left, top, right, bottom = face.box
-        if face.intervals:
-            (x0, x1), (y0, y1) = face.intervals[:2]
-            left, top = min(left, x0), min(top, y0)
-            right, bottom = max(right, x1), max(bottom, y1)
-        envelopes.append((left, top, right, bottom))
-    # Expire each envelope once. Outside the boundary path of the y prefix,
-    # every subtree we descend contains a cross-pass overlap. This uses
-    # linear index space and O((n + overlaps) log n) sweep work.
-    expiry = []
-    active = _ActiveIntervals(envelopes)
-    for index in sorted(range(len(faces)), key=lambda i: envelopes[i][0]):
-        check()
-        left, top, right, bottom = envelopes[index]
-        while expiry and expiry[0][0] <= left:
-            check()
-            _, expired = heappop(expiry)
-            active.update(expired)
-        source = faces[index].source
-        for other in active.overlapping(top, bottom, source):
-            check()
-            if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
-                earlier, later = sorted((index, other))
-                matches[later][earlier] = _distance(faces[index], faces[other])
-        active.update(index, (bottom, source))
-        heappush(expiry, (right, index))
+    for index, other in _candidates(faces, check):
+        if _compatible(faces[index], faces[other], minimum_iou, point_tolerance):
+            earlier, later = sorted((index, other))
+            matches[later][earlier] = _distance(faces[index], faces[other])
     return matches
 
 
