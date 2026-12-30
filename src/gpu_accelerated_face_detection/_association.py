@@ -79,16 +79,17 @@ def _merge(group: list[Detection], weighted: bool) -> Detection:
 
 
 def _distance(a: Detection, b: Detection) -> float:
-    """Charge both corner motion and corresponding landmark motion in pixels."""
+    """Round the sum of all measured corner and landmark distances once."""
     def displacement(p, q):
         # Convert only the displacement to solver precision. Rounding absolute
         # positions first can change a tie when both faces move together.
         return math.hypot(p[0]-q[0], p[1]-q[1])
 
-    corners = displacement(a.box[:2], b.box[:2]) + displacement(a.box[2:], b.box[2:])
-    if a.landmarks is None or b.landmarks is None:
-        return corners
-    return corners + math.fsum(displacement(p, q) for p, q in zip(a.landmarks, b.landmarks))
+    # Rounded subtotals can turn a strict preference into a tie before solving.
+    terms = [displacement(a.box[:2], b.box[:2]), displacement(a.box[2:], b.box[2:])]
+    if a.landmarks is not None and b.landmarks is not None:
+        terms.extend(displacement(p, q) for p, q in zip(a.landmarks, b.landmarks))
+    return math.fsum(terms)
 
 
 def _prior_matches(faces, settings, check):

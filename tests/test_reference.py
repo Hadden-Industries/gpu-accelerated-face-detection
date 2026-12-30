@@ -242,6 +242,42 @@ def test_distinct_tile_displacements(weighted, swap, reverse, index, ulps):
     assert merged.landmarks[0] == pytest.approx((x+20, 40), rel=0, abs=1e-10)
 
 
+@pytest.mark.parametrize("vertical,swap,reverse", list(product((False, True), repeat=3)))
+@pytest.mark.parametrize("move_corners", [False, True])
+@pytest.mark.parametrize("farther", [0, 1, None])
+def test_seven_term_edge_cost(vertical, swap, reverse, move_corners, farther):
+    """Keep the farther face, breaking only genuine ties by canonical order."""
+    pair = [shifted(x - (1024 if swap else 0), .5) for x in (1050, 1058)]
+    single = shifted(1054 if swap else 30, .95)
+    if move_corners:
+        # Two corners and both eyes each move 4 + 2**-50 measured pixels.
+        # Together they contribute one full step above the baseline cost of 28.
+        for i, row in enumerate((*pair, single)):
+            row[1] = row[5] = row[7] = .25 + (3*2**-25 if i == farther else 0)
+    else:
+        # The first eye moves 3 + 5*2**-51 measured pixels. With the other
+        # six terms totalling 15, that excess crosses half a step above 18.
+        single[1], single[5] = 0, 1
+        for i, row in enumerate(pair):
+            row[1], row[5] = 0, 1 + (2**-23 if i == farther else 0)
+            for column, gap in zip(range(4, 14, 2), (3, 2, 2, 2, 1)):
+                row[column] = single[column] + (-1024 if swap else 1024) + (2*i-1)*gap
+    if reverse:
+        pair.reverse()
+    tiles = [[orient(row, vertical) for row in pair], [orient(single, vertical)]]
+    if swap:
+        tiles.reverse()
+    w, h = (128, 2304) if vertical else (2304, 128)
+    active = session(Detector([], *tiles), Encoder(*([[1, 0]] * 4)),
+                     tiles=True, minimum_iou=.7, point_tolerance=.08)
+    result = active.analyze(replace(REQUEST, width=w, height=h, rgb=bytes(w*h*3)))
+    assert result.status == "ok", result
+    survivor, merged = sorted(result.observations.values(), key=lambda face: face.score)
+    assert survivor.score == .5 and survivor.box[int(vertical)] == (1050 if farther == 0 else 1058)
+    assert merged.box[int(vertical)] == 1054
+    assert survivor.vectors and merged.vectors
+
+
 @pytest.mark.parametrize("rows", [
     [[(0.,), (0.,)], [(0.,), (0.,)]],
     [[(math.nextafter(28., 29.),), (28.,)], [(28.,), (28.,)]],
@@ -371,6 +407,41 @@ def orient(row, vertical):
 
 
 @pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("point", [0., math.nan])
+@pytest.mark.parametrize("extent", [2**-50, 2**-48, 2**-47-2**-71, 2**-47, 2**-47+2**-70, 2**-46])
+def test_positive_extent_round_trip(vertical, point, extent):
+    """Keep the one-step box across the rounding midpoint, alongside a usable sibling."""
+    tiny = orient([64, 5, extent, 100, *([point] * 10), .5], vertical)
+    detector = Detector([FACE, tiny])
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(detector, encoder)
+    result = active.analyze(REQUEST)
+    assert result.status == "ok", result
+    good, small = result.observations.values()
+    assert good.box == (10, 5, 100, 105) and good.vectors == {"xy": struct.pack("<ff", 1, 0)}
+    assert small.box == ((5, 64, 105, 64+2**-46) if vertical else (64, 5, 64+2**-46, 105))
+    assert small.landmarks is None and small.missing == {"xy": "missing-landmarks"}
+    assert small.tier == "unusable" and not small.vectors
+
+    stored = reembed_request()
+    box = tuple(json.loads(json.dumps(small.box)))
+    saved = replace(stored.geometry["first"], box=box, landmarks=None)
+    again = active.reembed(replace(stored, geometry={"tiny": saved, "good": stored.geometry["first"]}))
+    assert again.status == "ok" and again.vectors == {"good": good.vectors}
+    assert again.missing == {"tiny": {"xy": "incompatible-geometry"}}
+    assert len(detector.calls) == 1 and len(encoder.aligned) == 2
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("start,extent", [(64, 0), (120, 2**-50), (-2**-50, 2**-50)])
+def test_invisible_extent_still_fails(vertical, start, extent):
+    """Rounding must never rescue an empty interval or an off-frame detection."""
+    row = orient([start, 5, extent, 100, *([math.nan] * 10), .5], vertical)
+    result = session(Detector([row]), Encoder()).analyze(REQUEST)
+    assert result.status == "failed" and not hasattr(result, "observations")
+
+
+@pytest.mark.parametrize("vertical", [False, True])
 @pytest.mark.parametrize("offset,count", [
     (2**-15, 1), (2**-14, 1), (np.nextafter(np.float32(2**-14), np.inf), 2),
 ])
@@ -401,6 +472,24 @@ def scaled_faces(side, first, native=None, *, weighted=False, vertical=False, ot
     faces = list(result.observations.values())
     assert len(encoder.aligned) == sum(bool(face.vectors) for face in faces)
     return faces
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("start,extent", [
+    (1600-2**-13, 2**-50), (1600-2**-12, 2**-50), (64, 2**-47),
+])
+def test_scaled_extent_encloses_exact_box(vertical, start, extent):
+    """Near the border each edge can need adjustment. At 64 both need it."""
+    row = [start, 5, extent, 100, *([math.nan] * 10), .5]
+    face, = scaled_faces(1601, row, vertical=vertical)
+    scale = Fraction(1601, 1600)
+    low, high = Fraction(start)*scale, (Fraction(start)+Fraction(extent))*scale
+    assert float(low) == float(high)
+    left, right = face.box[int(vertical)::2]
+    assert 0 <= left <= low < high <= right <= 1601
+    assert math.nextafter(left, math.inf) > low and math.nextafter(right, -math.inf) < high
+    assert face.box[1-int(vertical)::2] == (float(5*scale), float(105*scale))
+    assert face.missing == {"xy": "missing-landmarks"}
 
 
 def neighbours(value):

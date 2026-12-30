@@ -116,11 +116,21 @@ def _publish_axis(low, high, values, native):
 
 
 def _publish_geometry(box, landmarks):
-    """Preserve exact and native eligibility through publication, including after fusion."""
+    """Keep every visible box positive and preserve crop eligibility at both precisions."""
     edges = tuple(map(float, box))
     validated = _validated_crop_points(box, landmarks)
     if validated is None:
-        return edges, None
+        # Without native centres to constrain rounding, a visible interval
+        # can collapse to one float. Move only inward-rounded edges of that
+        # interval. One step encloses the exact edge within the integer frame.
+        rounded = list(edges)
+        for low, high in ((0, 2), (1, 3)):
+            if edges[low] == edges[high] and box[low] < box[high]:
+                if edges[low] > box[low]:
+                    rounded[low] = math.nextafter(edges[low], -math.inf)
+                if edges[high] < box[high]:
+                    rounded[high] = math.nextafter(edges[high], math.inf)
+        return tuple(rounded), None
     points, native = validated
     if _valid_points(edges, points) and _valid_points(edges, native):
         return edges, points
