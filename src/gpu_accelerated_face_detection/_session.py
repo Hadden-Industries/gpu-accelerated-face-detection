@@ -2,17 +2,17 @@
 
 import hashlib
 import math
-import re
 import struct
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from types import MappingProxyType
+from typing import get_args
 
 from ._profile import _finite, _identifier, _validate_profile
 from .analysis import (
     UNIT_NORM_TOLERANCE, Analysis, AnalysisFailure, AnalyzeRequest, Description,
-    Observation, Pair,
+    FailureStatus, MissingReason, Observation, Pair, QualityTier,
 )
 
 
@@ -21,8 +21,22 @@ type _Rows = tuple[tuple[str, Observation], ...]
 type _Compute = Callable[[int, int, memoryview], tuple[_Rows, tuple[Pair, ...]]]
 
 
+def _snapshot[T](source: Mapping[str, T], allowed: dict) -> dict[str, T]:
+    """Detach declared keys without letting dict conversion hide repetitions."""
+    if not isinstance(source, Mapping):
+        raise ValueError
+    values = {}
+    for key in source:
+        if type(key) is not str or key not in allowed or key in values:
+            raise ValueError
+        values[key] = source[key]
+    return values
+
+
 def _pixels(request: AnalyzeRequest) -> memoryview | None:
     """Borrow a flat, read-only view or refuse before the adapter runs."""
+    if type(request.rgb) is not bytes and type(request.rgb) is not memoryview:
+        return None
     if any(type(n) is not int or n <= 0 for n in (request.width, request.height)):
         return None
     try:
@@ -57,7 +71,8 @@ def _observation(
     left, top, right, bottom = face.box
     if not (
         all(map(_finite, face.box)) and 0 <= left < right <= width
-        and 0 <= top < bottom <= height and _finite(face.score) and _identifier(face.tier)
+        and 0 <= top < bottom <= height and _finite(face.score)
+        and type(face.tier) is str and face.tier in get_args(QualityTier)
     ):
         raise ValueError
     if face.landmarks is not None:
@@ -69,16 +84,15 @@ def _observation(
             x, y = point
             if not (0 <= x <= width and 0 <= y <= height):
                 raise ValueError
+        left_eye, right_eye, _, left_mouth, right_mouth = face.landmarks
+        if left_eye[0] > right_eye[0] or left_mouth[0] > right_mouth[0]:
+            raise ValueError
 
-    # Converting arbitrary iterables to dictionaries could conceal duplicate spaces.
-    if not isinstance(face.vectors, Mapping) or not isinstance(face.missing, Mapping):
-        raise ValueError
-    vectors, missing = dict(face.vectors), dict(face.missing)
+    vectors = _snapshot(face.vectors, dimensions)
+    missing = _snapshot(face.missing, dimensions)
     if vectors.keys() & missing.keys() or vectors.keys() | missing.keys() != dimensions.keys():
         raise ValueError
-    # A missing-vector code is a bounded label, never a native exception or path.
-    if any(type(code) is not str or not re.fullmatch("[a-z][a-z0-9-]{0,63}", code)
-           for code in missing.values()):
+    if any(type(code) is not str or code not in get_args(MissingReason) for code in missing.values()):
         raise ValueError
     if any(not _unit_vector(value, dimensions[key]) for key, value in vectors.items()):
         raise ValueError
@@ -92,19 +106,44 @@ def _observations(
     if type(rows) is not tuple or type(pairs) is not tuple:
         raise ValueError
     observations = {}
-    for key, face in rows:
+    for row in rows:
+        if type(row) is not tuple:
+            raise ValueError
+        key, face = row
         if not _identifier(key) or key in observations:
             raise ValueError
         observations[key] = _observation(face, width, height, dimensions)
     seen = set()
     for pair in pairs:
-        if type(pair) is not Pair or pair.kind not in ("distinct", "possible-repeat", "unknown"):
+        if (
+            type(pair) is not Pair or type(pair.kind) is not str
+            or pair.kind not in ("distinct", "possible-repeat", "unknown")
+            or not _identifier(pair.first) or not _identifier(pair.second)
+        ):
             raise ValueError
         endpoints = frozenset((pair.first, pair.second))
         if len(endpoints) != 2 or endpoints in seen or not endpoints <= observations.keys():
             raise ValueError
         seen.add(endpoints)
     return MappingProxyType(observations)
+
+
+def _failure(error: Exception, stage: str) -> tuple[FailureStatus, str]:
+    """Keep the recovery category and stage without retaining native exceptions."""
+    if isinstance(error, CancelledError):
+        return "cancelled", f"{stage}-cancelled"
+    if isinstance(error, MemoryError):
+        return "resource-limit", f"{stage}-memory"
+    if isinstance(error, ImportError):
+        return "unavailable", "runtime-unavailable"
+    if isinstance(error, FileNotFoundError):
+        return "unavailable", "assets-unavailable" if stage == "assets" else "model-unavailable"
+    if isinstance(error, (ValueError, TypeError, OverflowError)):
+        if stage == "assets":
+            return "unavailable", "assets-unavailable"
+        if stage == "result":
+            return "failed", "invalid-result"
+    return "failed", f"{stage}-failed"
 
 
 class _Session:
@@ -122,41 +161,46 @@ class _Session:
         any fallback before returning a synchronous callable.
         """
         self._compute: _Compute | None = None
-        self._unavailable = "runtime-unavailable"
+        self._disabled: tuple[FailureStatus, str] = ("unavailable", "runtime-unavailable")
         self._dimensions: dict[str, int] = {}
+        self._description = Description(
+            profile=None, detector=None, preprocessing=None, weights=(), spaces=(),
+            policy=None, providers=(), operations=(),
+        )
         if description is None:
             if load is not None or assets is not None:
                 raise ValueError("missing profile")
-            self._description = Description(
-                profile=None, detector=None, preprocessing=None, weights=(), spaces=(),
-                policy=None, providers=(), operations=(),
-            )
             return
         try:
             self._dimensions = _validate_profile(description)
+            self._description = replace(description, providers=(), operations=())
         except (TypeError, ValueError, OverflowError):
             raise ValueError("invalid profile") from None
+        except Exception as error:
+            self._disabled = _failure(error, "profile")
+            return
 
-        self._description = replace(description, providers=(), operations=())
         if load is None:
             return
 
         # Hash and load the same immutable bytes, never reopen a changed path.
-        snapshot = dict(assets) if assets is not None else {}
-        if len(snapshot) != len(description.weights) or any(
-            type(snapshot.get(name)) is not bytes
-            or hashlib.sha256(snapshot[name]).hexdigest() != digest
-            for name, digest in description.weights
-        ):
-            self._unavailable = "assets-unavailable"
-            return
+        stage = "assets"
         try:
+            snapshot = _snapshot(assets, dict(description.weights)) if assets is not None else {}
+            if len(snapshot) != len(description.weights) or any(
+                type(snapshot.get(name)) is not bytes
+                or hashlib.sha256(snapshot[name]).hexdigest() != digest
+                for name, digest in description.weights
+            ):
+                self._disabled = ("unavailable", "assets-unavailable")
+                return
+            stage = "load"
             compute = load(MappingProxyType(snapshot))
-        except Exception:
-            # Loading failures disable the capability without exposing native paths.
+            if not callable(compute):
+                raise ValueError
+        except Exception as error:
+            self._disabled = _failure(error, stage)
             return
-        if not callable(compute):
-            raise ValueError("invalid adapter")
         self._compute = compute
         self._description = description
 
@@ -166,34 +210,36 @@ class _Session:
 
     def analyze(self, request: AnalyzeRequest) -> Analysis | AnalysisFailure:
         """Check request bindings and publish only complete local results."""
-        bindings = dict(token=request.token, profile=request.profile, photo=request.photo)
-        if not all(map(_identifier, bindings.values())) or (
-            self._description.profile is not None and request.profile != self._description.profile
-        ):
+        bindings = dict(token="", profile="", photo="")
+        if type(request) is not AnalyzeRequest:
             return AnalysisFailure(**bindings, status="invalid-input", reason="request-binding")
-        pixels = _pixels(request)
-        if pixels is None:
-            return AnalysisFailure(**bindings, status="invalid-input", reason="rgb-layout")
+        stage = "rgb"
         try:
+            for name in bindings:
+                value = getattr(request, name)
+                if type(value) is str:
+                    bindings[name] = value
+            if not all(map(_identifier, bindings.values())) or (
+                self._description.profile is not None and request.profile != self._description.profile
+            ):
+                return AnalysisFailure(**bindings, status="invalid-input", reason="request-binding")
+            pixels = _pixels(request)
+            if pixels is None:
+                return AnalysisFailure(**bindings, status="invalid-input", reason="rgb-layout")
             with pixels:
                 if self._compute is None:
-                    return AnalysisFailure(
-                        **bindings, status="unavailable", reason=self._unavailable,
-                    )
+                    status, reason = self._disabled
+                    return AnalysisFailure(**bindings, status=status, reason=reason)
+                stage = "analysis"
                 batch = self._compute(request.width, request.height, pixels)
+            stage = "result"
+            if type(batch) is not tuple:
+                raise ValueError
             rows, pairs = batch
             observations = _observations(
                 rows, pairs, request.width, request.height, self._dimensions,
             )
-        except CancelledError:
-            return AnalysisFailure(**bindings, status="cancelled", reason="analysis-cancelled")
-        except MemoryError:
-            return AnalysisFailure(**bindings, status="resource-limit", reason="analysis-memory")
-        except FileNotFoundError:
-            return AnalysisFailure(**bindings, status="unavailable", reason="model-unavailable")
-        except (ValueError, TypeError, OverflowError):
-            return AnalysisFailure(**bindings, status="failed", reason="invalid-result")
-        except Exception:
-            # Native exceptions may disclose file paths or copies of caller data.
-            return AnalysisFailure(**bindings, status="failed", reason="analysis-failed")
-        return Analysis(**bindings, observations=observations, pairs=pairs)
+            return Analysis(**bindings, observations=observations, pairs=pairs)
+        except Exception as error:
+            status, reason = _failure(error, stage)
+            return AnalysisFailure(**bindings, status=status, reason=reason)

@@ -2,11 +2,13 @@
 
 import math
 import struct
+from collections import UserDict, UserString
 from concurrent.futures import CancelledError
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+from gpu_accelerated_face_detection import open_session
 from gpu_accelerated_face_detection._session import _Session
 from gpu_accelerated_face_detection.analysis import (
     AnalyzeRequest, Description, Observation, Pair, Policy, Session, Space,
@@ -35,6 +37,54 @@ REQUEST = AnalyzeRequest(
 def _fixture_session(description, compute) -> Session:
     """Replace only the unavailable model loader, keeping real admission and validation."""
     return _Session(description, assets=ASSETS, load=lambda _: compute)
+
+
+@pytest.mark.parametrize("field", ["token", "profile", "photo"])
+def test_rejected_bindings_cannot_carry_pixels(field):
+    """Keep good bindings while rejecting a buffer in any identity slot."""
+    request = replace(REQUEST, **{field: RGB})
+    expected = {"token": "t", "profile": "fixture-1", "photo": "B", field: ""}
+    for session in (open_session(), _fixture_session(PROFILE, lambda *_: ((), ()))):
+        result = session.analyze(request)
+        assert result.status == "invalid-input"
+        assert {key: getattr(result, key) for key in expected} == expected
+        assert repr(RGB) not in repr(request) + repr(result)
+
+
+def test_opaque_bindings_round_trip_outside_diagnostics():
+    """Opaque references may contain punctuation and non-ASCII text."""
+    request = replace(REQUEST, token="private:Δ/1", photo="private B")
+    session = _fixture_session(PROFILE, lambda *_: ((("private-key", B1),), ()))
+    for result in (session.analyze(request), open_session().analyze(request)):
+        assert result.token == request.token and result.photo == request.photo
+        assert "private" not in repr(result) + repr(request)
+
+
+def test_rgb_refuses_untrusted_exporters_without_borrowing():
+    """No arbitrary Python buffer callback may execute during admission."""
+    attempts = []
+
+    class Exporter:
+        def __buffer__(self, flags):
+            attempts.append(flags)
+            raise OSError("private path")
+
+    released = memoryview(RGB)
+    released.release()
+    for rgb in (Exporter(), bytearray(RGB), released):
+        result = open_session().analyze(replace(REQUEST, rgb=rgb))
+        assert result.status == "invalid-input" and result.reason == "rgb-layout"
+    assert not attempts
+
+
+def test_rgb_acquisition_memory_failure(monkeypatch):
+    """Simulate allocation failure without exhausting the machine."""
+    def exhausted(request):
+        raise MemoryError("private path")
+
+    monkeypatch.setattr("gpu_accelerated_face_detection._session._pixels", exhausted)
+    result = open_session().analyze(REQUEST)
+    assert result.status == "resource-limit" and "private" not in repr(result)
 
 
 def test_discovery_and_missing_runtime():
@@ -105,6 +155,46 @@ def test_approved_bytes_are_loaded_once():
 
 @pytest.mark.parametrize(("error", "status"), [
     (CancelledError, "cancelled"), (MemoryError, "resource-limit"),
+    (ImportError, "unavailable"),
+    (FileNotFoundError, "unavailable"), (RuntimeError, "failed"),
+])
+@pytest.mark.parametrize("stage", ["profile", "snapshot", "load", "compute"])
+def test_failure_stages_preserve_recovery_options(error, status, stage, monkeypatch):
+    """Translate setup and runtime errors without publishing a partial capability."""
+    attempts = []
+
+    def interrupt(where):
+        attempts.append(where)
+        if where == stage:
+            raise error("private path")
+
+    class Assets(UserDict):
+        def __iter__(self):
+            interrupt("snapshot")
+            return super().__iter__()
+
+    def load(verified):
+        assert verified == ASSETS
+        interrupt("load")
+        return lambda *_: interrupt("compute")
+
+    if stage == "profile":
+        monkeypatch.setattr(
+            "gpu_accelerated_face_detection._session._validate_profile",
+            lambda _: interrupt("profile"),
+        )
+    session = _Session(PROFILE, assets=Assets(ASSETS), load=load)
+    result = session.analyze(REQUEST)
+    assert attempts[-1] == stage
+    assert session.describe().operations == (("analyze",) if stage == "compute" else ())
+    if stage == "profile":
+        assert session.describe().profile is None
+    assert result.status == status and not hasattr(result, "observations")
+    assert 0 < len(result.reason) < 64 and "private" not in repr(result)
+
+
+@pytest.mark.parametrize(("error", "status"), [
+    (CancelledError, "cancelled"), (MemoryError, "resource-limit"),
     (FileNotFoundError, "unavailable"), (RuntimeError, "failed"),
 ])
 def test_failure_releases_pixels_without_exporting_diagnostics(error, status, caplog, capsys):
@@ -126,6 +216,8 @@ def test_failure_releases_pixels_without_exporting_diagnostics(error, status, ca
 
 @pytest.mark.parametrize("changes", [
     {"profile": ""}, {"providers": ()}, {"operations": ("rank",)},
+    {"operations": (UserString("analyze"),)}, {"providers": (UserString("fixture"),)},
+    {"spaces": (Space(id="xy", dimension=2, layout=UserString("fp32-le")),)},
     {"weights": (("encoder", "not-a-digest"),)},
     {"spaces": PROFILE.spaces * 2}, {"spaces": (Space(id="xy", dimension=0),)},
     {"spaces": (Space(id="xy", dimension=2, layout="fp16"),)},
@@ -162,6 +254,53 @@ REPEAT = Pair(first="b1", second="b2", kind="possible-repeat")
 DISTINCT = Pair(first="b3", second="b1", kind="distinct")
 
 
+class RepeatingKeys(UserDict):
+    """A mapping with valid values but ambiguous iteration."""
+
+    def __iter__(self):
+        yield from self.data
+        yield from self.data
+
+
+@pytest.mark.parametrize("assets", [
+    RepeatingKeys(ASSETS), {UserString("detector"): b"abc", "encoder": b"hello"},
+])
+def test_asset_snapshot_requires_unique_string_keys(assets):
+    """Never collapse repeated or mutable names into a valid asset manifest."""
+    loads = []
+    session = _Session(PROFILE, assets=assets, load=loads.append)
+    assert not loads and session.analyze(REQUEST).status == "unavailable"
+
+
+@pytest.mark.parametrize("batch", [[(), ()], iter(((), ())), ((["b1", B1],), ())])
+def test_malformed_batches_cannot_report_success(batch):
+    """Only a well-formed adapter response can establish an empty photo."""
+    result = _fixture_session(PROFILE, lambda *_: batch).analyze(REQUEST)
+    assert result.status == "failed" and result.reason == "invalid-result"
+
+
+def test_equal_horizontal_landmarks_and_explicit_missing_evidence():
+    """Equal x coordinates do not imply reversal, even for an unusable crop."""
+    face = replace(
+        B3, tier="unusable", missing={"xy": "low-quality"},
+        landmarks=((2.5, 0), (2.5, 1), (2.4, 1), (2.1, 1), (2.1, 2)),
+    )
+    result = _fixture_session(PROFILE, lambda *_: ((("b3", face),), ())).analyze(REQUEST)
+    assert result.status == "ok" and result.observations == {"b3": face}
+
+
+def test_each_space_keeps_its_own_detached_outcome():
+    """A missing secondary space does not invalidate a good primary vector."""
+    profile = replace(PROFILE, spaces=(*PROFILE.spaces, Space(id="other", dimension=3)))
+    face = replace(B1, tier="weak", vectors=UserDict(B1.vectors), missing={"other": "unaligned"})
+    result = _fixture_session(profile, lambda *_: ((("b1", face),), ())).analyze(REQUEST)
+    face.vectors.clear()
+    face.missing.clear()
+    assert result.status == "ok"
+    assert result.observations["b1"].vectors == B1.vectors
+    assert result.observations["b1"].missing == {"other": "unaligned"}
+
+
 def test_reflections_keep_their_keys_and_own_evidence():
     """C1 reversed detections include an unusable crop and two similar vectors."""
     rows = (("b3", B3), ("b2", B2), ("b1", replace(B1, vectors=dict(B1.vectors))))
@@ -183,6 +322,14 @@ def test_reflections_keep_their_keys_and_own_evidence():
 @pytest.mark.parametrize("changes", [
     {"box": (0, 0, 4, 2)}, {"box": (1, 0, 1, 2)}, {"box": (0, math.nan, 2, 2)},
     {"score": math.inf}, {"landmarks": ((1, 1),)}, {"landmarks": ((math.nan, 0),) * 5},
+    {"landmarks": ((0.8, 0.5), (0.2, 0.5), (0.5, 1), (0.3, 1.4), (0.7, 1.4))},
+    {"landmarks": ((0.2, 0.5), (0.8, 0.5), (0.5, 1), (0.7, 1.4), (0.3, 1.4))},
+    {"tier": "C:/private/path"}, {"tier": "private"}, {"tier": UserString("clear")},
+    {"vectors": {}, "missing": {"xy": "private"}},
+    {"vectors": RepeatingKeys(B1.vectors)},
+    {"vectors": {}, "missing": RepeatingKeys(B3.missing)},
+    {"vectors": {UserString("xy"): B1.vectors["xy"]}},
+    {"vectors": {}, "missing": {UserString("xy"): "occluded"}},
     {"vectors": {}}, {"missing": {"xy": "occluded"}}, {"vectors": {"other": b""}},
     {"vectors": {}, "missing": {"xy": "C:/private/path"}},
     {"vectors": {}, "missing": {"xy": "x" * 1000}},
@@ -206,6 +353,9 @@ def test_bad_second_face_refuses_the_whole_result(changes):
     (("b1", "b1"), ()), (("b1", ""), ()), (("b1", "b2"), (DISTINCT,)),
     (("b1", "b2"), (replace(REPEAT, second="b1"),)),
     (("b1", "b2"), (replace(REPEAT, kind="confirmed"),)),
+    (("b1", "b2"), (replace(REPEAT, kind=UserString("possible-repeat")),)),
+    (("b1", "b2"), (replace(REPEAT, first=UserString("b1")),)),
+    (("b1", "b2"), (replace(REPEAT, second=UserString("b2")),)),
     (("b1", "b2"), (REPEAT, replace(REPEAT, first="b2", second="b1"))),
 ])
 def test_ambiguous_keys_and_pairs_are_atomic_failures(keys, pairs):

@@ -9,6 +9,14 @@ from typing import Final, Literal, Protocol
 # This is neither a match threshold nor a device parity tolerance.
 UNIT_NORM_TOLERANCE: Final = 1e-5
 
+# Closed adapter labels keep paths and free-form diagnostics out of evidence.
+QualityTier = Literal["clear", "weak", "uncertain", "unusable"]
+MissingReason = Literal[
+    "missing-landmarks", "incompatible-geometry", "invalid-vector", "occluded",
+    "unaligned", "low-quality", "unavailable",
+]
+FailureStatus = Literal["cancelled", "invalid-input", "unavailable", "resource-limit", "failed"]
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Space:
@@ -51,22 +59,22 @@ class Description:
 class AnalyzeRequest:
     """Borrow upright packed RGB8 until return. Keep the buffer stable throughout."""
 
-    token: str
-    profile: str
-    photo: str
-    width: int
-    height: int
+    token: str = field(repr=False)
+    profile: str = field(repr=False)
+    photo: str = field(repr=False)
+    width: int = field(repr=False)
+    height: int = field(repr=False)
     rgb: bytes | memoryview = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AnalysisFailure:
-    """Request bindings and a fixed diagnostic, without partial observations."""
+    """Echo plain string bindings, substituting "" for a non-string binding."""
 
-    token: str
-    profile: str
-    photo: str
-    status: Literal["cancelled", "invalid-input", "unavailable", "resource-limit", "failed"]
+    token: str = field(repr=False)
+    profile: str = field(repr=False)
+    photo: str = field(repr=False)
+    status: FailureStatus
     reason: str
     operation: Literal["analyze"] = field(default="analyze", init=False)
 
@@ -76,15 +84,15 @@ class Observation:
     """Upright half-open pixel edges and per-space evidence for one detection.
 
     Optional landmarks are eyes, nose, mouth corners in image-left-first order.
-    Use a short lowercase reason code per missing vector (up to 64 ASCII
-    letters, digits or hyphens, beginning with a letter).
+    Use QualityTier independently of detection confidence and one MissingReason
+    for each space without a usable vector. Neither field accepts adapter text.
     """
 
     box: tuple[float, float, float, float]
     score: float
-    tier: str
+    tier: QualityTier
     vectors: Mapping[str, bytes] = field(repr=False)
-    missing: Mapping[str, str]
+    missing: Mapping[str, MissingReason]
     landmarks: tuple[tuple[float, float], ...] | None = field(default=None, repr=False)
 
 
@@ -92,8 +100,8 @@ class Observation:
 class Pair:
     """Revisable hint for two different local keys in this photo."""
 
-    first: str
-    second: str
+    first: str = field(repr=False)
+    second: str = field(repr=False)
     kind: Literal["distinct", "possible-repeat", "unknown"]
 
 
@@ -101,11 +109,11 @@ class Pair:
 class Analysis:
     """Complete evidence keyed by local IDs. An empty mapping means no faces."""
 
-    token: str
-    profile: str
-    photo: str
-    observations: Mapping[str, Observation]
-    pairs: tuple[Pair, ...]
+    token: str = field(repr=False)
+    profile: str = field(repr=False)
+    photo: str = field(repr=False)
+    observations: Mapping[str, Observation] = field(repr=False)
+    pairs: tuple[Pair, ...] = field(repr=False)
     status: Literal["ok"] = field(default="ok", init=False)
     operation: Literal["analyze"] = field(default="analyze", init=False)
 
