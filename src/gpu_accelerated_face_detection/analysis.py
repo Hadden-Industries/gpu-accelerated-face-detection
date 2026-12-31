@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, Protocol, final
 
 if TYPE_CHECKING:
-    from .gallery import RankFailure, Ranking, RankRequest
+    from .gallery import Proposal, ProposeFailure, ProposeRequest, RankFailure, Ranking, RankRequest
 
 
 # Absolute error on the decoded L2 norm allows FP32 normalization roundoff.
@@ -236,4 +236,8 @@ class Session(Protocol):
 
     def rank(self, request: RankRequest) -> Ranking | RankFailure:
         """Rank distinct originals for one selected observation."""
+        ...
+
+    def propose(self, request: ProposeRequest) -> Proposal | ProposeFailure:
+        """Suggest memberships for one immutable revision without storing them."""
         ...

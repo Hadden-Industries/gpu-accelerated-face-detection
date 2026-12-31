@@ -34,9 +34,13 @@ def _edges(
         yield edge
 
 
-def exclusions(
-    constraints: Constraints, photos: Mapping[str, str], query: str, check: Callable[[], None],
-) -> set[str]:
+class Contradiction(ValueError):
+    """Active owner facts conflict even without any inferred assignments."""
+
+
+def decisions(
+    constraints: Constraints, photos: Mapping[str, str], check: Callable[[], None],
+) -> tuple[dict[str, _Node], dict[_Node, str], dict[_Node, set[_Node]]]:
     """Close positives only, then lift each negative to its two components.
 
     The host canonicalizes person aliases and projects off-gallery evidence
@@ -52,6 +56,7 @@ def exclusions(
             adjacent.setdefault(right, []).append(left)
 
     roots = {}
+    people = {}
     for root in adjacent:
         if root in roots:
             continue
@@ -63,31 +68,38 @@ def exclusions(
             node = pending.pop()
             if node[0]:
                 if has_person:
-                    raise ValueError
+                    raise Contradiction
                 has_person = True
+                people[root] = node[1]
             for neighbor in adjacent[node]:
                 if neighbor not in roots:
                     roots[neighbor] = root
                     pending.append(neighbor)
 
-    source = roots.get((False, query), (False, query))
-    blocked = set()
+    blocked = {}
     for entries, person in ((constraints.separations, False), (constraints.rejections, True)):
         for left, right in _edges(entries, person, photos, check):
             first, second = roots.get(left, left), roots.get(right, right)
             if first == second:
-                raise ValueError
-            if first == source:
-                blocked.add(second)
-            if second == source:
-                blocked.add(first)
-    excluded = set()
-    for person, key in blocked:
-        # A separated singleton need not appear in the positive graph.
-        if not person:
-            excluded.add(key)
-    for node, root in roots.items():
+                raise Contradiction
+            blocked.setdefault(first, set()).add(second)
+            blocked.setdefault(second, set()).add(first)
+    components = {}
+    for key in photos:
         check()
-        if not node[0] and root in blocked:
-            excluded.add(node[1])
+        components[key] = roots.get((False, key), (False, key))
+    return components, people, blocked
+
+
+def exclusions(
+    constraints: Constraints, photos: Mapping[str, str], query: str, check: Callable[[], None],
+) -> set[str]:
+    """Reduce owner constraints to the forbidden rows for one search."""
+    roots, _, conflicts = decisions(constraints, photos, check)
+    blocked = conflicts.get(roots[query], ())
+    excluded = set()
+    for key, root in roots.items():
+        check()
+        if root in blocked:
+            excluded.add(key)
     return excluded

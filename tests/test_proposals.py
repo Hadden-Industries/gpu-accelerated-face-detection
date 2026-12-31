@@ -1,0 +1,458 @@
+"""G4 synthetic policy fixtures. No production calibration is implied."""
+
+import math
+import struct
+from dataclasses import replace
+from itertools import permutations
+
+import pytest
+
+import gpu_accelerated_face_detection as package
+from gpu_accelerated_face_detection import gallery
+from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, Space
+
+
+THRESHOLDS = (("linkage", .8), ("attachment", .8), ("margin", .05), ("support", 2))
+
+
+def session(thresholds=THRESHOLDS, **options):
+    return package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=2),),
+        policy=Policy(id="p", weights=(("x", 1.),), thresholds=thresholds), **options,
+    )
+
+
+def request(rows, **changes):
+    return gallery.ProposeRequest(**(dict(
+        token="t", profile="f", revision="r", policy="p", rows=rows,
+        prototypes={}, mode="reconcile",
+    ) | changes))
+
+
+def test_only_complete_explicit_policy_advertises_proposals():
+    assert session().describe().operations == ("rank", "propose")
+    for thresholds in ((), THRESHOLDS[:-1], THRESHOLDS[:-1] + (("support", 1.5),),
+                       (("linkage", -2),) + THRESHOLDS[1:]):
+        provider = session(thresholds)
+        assert provider.describe().operations == ("rank",)
+        assert provider.propose(request({})).status == "unavailable"
+    assert package.open_session().propose(request({})).status == "unavailable"
+    result = session().propose(request({}))
+    assert (result.status, result.token, result.profile, result.revision, result.operation) == (
+        "ok", "t", "f", "r", "propose",
+    )
+    assert result.groups == result.unassigned == () and result.review == {}
+
+
+def test_misrouting_is_refused_before_probing_or_reading_the_gallery():
+    calls = []
+    provider = session(cancelled=lambda: calls.append(1))
+    sample = request(None)
+    pixels = AnalyzeRequest(token="t", profile="f", photo="a", width=1, height=1, rgb=b"rgb")
+    rank = gallery.RankRequest(token="t", profile="f", revision="r", policy="p",
+                               query=None, rows={}, limit=1)
+    for operation, wrong in (("rank", sample), ("analyze", sample), ("reembed", sample),
+                             ("propose", rank), ("propose", pixels),
+                             ("propose", replace(sample, policy="wrong"))):
+        failure = getattr(provider, operation)(wrong)
+        assert failure.status == "invalid-input" and failure.reason == "request-binding"
+        assert (failure.token, failure.profile, failure.operation) == ("t", "f", operation)
+        if operation in ("rank", "propose"):
+            assert failure.revision == ("" if wrong is pixels else "r")
+        else:
+            assert failure.photo == ""
+    assert not calls
+
+
+def face(key, score=1., tier="clear"):
+    return gallery.GalleryRow(
+        photo=key, burst=key, tier=tier, vectors={"x": struct.pack("<ff", score, math.sqrt(1-score**2))},
+    )
+
+
+def known(prototypes, **changes):
+    return gallery.Constraints(memberships=tuple(
+        (key, person) for person, keys in prototypes.items() for key in keys
+    ), **changes)
+
+
+def membership(result):
+    assert isinstance(result, gallery.Proposal)
+    return {group.person: group.members for group in result.groups}
+
+
+@pytest.mark.parametrize("tier", ["clear", "weak"])
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+def test_winner_support_runner_below_cutoff_and_correction(tier, mode):
+    prototypes = {"P": ("a", "b"), "Q": ("c", "d")}
+    rows = {k: face(k, s) for k, s in zip("abcd", [.82, .81, .79, .78])}
+    rows["q"] = face("q", tier=tier)
+    sample = request(rows, prototypes=prototypes, constraints=known(prototypes), mode=mode)
+    provider = session()
+    for score in (.79, .82):
+        disputed = provider.propose(replace(sample, rows=rows | {"c": face("c", score)}))
+        assert disputed.unassigned == ("q",) and "margin" in disputed.review["q"]
+    held = provider.propose(replace(sample, constraints=known(prototypes, rejections=(("q", "P"),))))
+    assert held.unassigned == ("q",)
+    rows.update(c=face("c", .74), d=face("d", .73))
+    result = provider.propose(sample)
+    assert membership(result) == {"P": ("a", "b", "q"), "Q": ("c", "d")}
+    group = result.groups[0]
+    assert group.exemplars == ("a", "b")
+    evidence, = group.scores
+    assert (evidence.kind, evidence.first, evidence.second) == ("attachment", "q", "a")
+    assert evidence.score == pytest.approx(.82)
+    for conflict in ({"rejections": (("q", "P"),)}, {"separations": (("q", "b"),)}):
+        corrected = provider.propose(replace(sample, constraints=known(prototypes, **conflict)))
+        assert corrected.unassigned == ("q",)
+    # A rejected competitor is no longer a compatible runner.
+    rows.update(c=face("c", .83))
+    corrected = provider.propose(replace(sample, constraints=known(prototypes, rejections=(("q", "Q"),))))
+    assert membership(corrected)["P"] == ("a", "b", "q")
+
+
+def test_burst_and_photo_repetitions_do_not_supply_independent_support():
+    keys = tuple(f"a{i}" for i in range(20))
+    for burst in ("event", None, "separate"):
+        prototypes = {"P": keys, "Q": ("b", "c")}
+        rows = {k: replace(face(k, .99), burst=k if burst == "separate" else burst,
+                           photo="one" if burst == "separate" else k) for k in keys}
+        rows.update(q=face("q", tier="weak"), b=face("b", .88), c=face("c", .87))
+        result = session().propose(request(rows, constraints=known(prototypes), prototypes=prototypes))
+        assert result.unassigned == ("q",) and "support" in result.review["q"]
+        if burst == "event":
+            assert result.groups[0].exemplars == ("a0",)
+
+
+def test_positive_closure_and_contradiction_are_atomic():
+    rows = {k: face(k) for k in "abc"}
+    sample = request(rows, constraints=gallery.Constraints(links=(("a", "b"), ("b", "c"))))
+    assert membership(session().propose(sample)) == {None: ("a", "b", "c")}
+    for bad in (dict(separations=(("a", "c"),)), dict(memberships=(("a", "P"), ("c", "Q"))),
+                dict(memberships=(("a", "P"),), rejections=(("c", "P"),))):
+        result = session().propose(replace(sample, constraints=replace(sample.constraints, **bad)))
+        assert (result.status, result.reason) == ("invalid-input", "contradictory-constraints")
+        assert not hasattr(result, "groups")
+
+
+def angles(*degrees):
+    return {key: face(key, math.cos(math.radians(angle)))
+            for key, angle in zip("abcdef", degrees)}
+
+
+def partition(result):
+    assert isinstance(result, gallery.Proposal)
+    members = [group.members for group in result.groups] + [(k,) for k in result.unassigned]
+    assert sum(map(len, members)) == len({k for ids in members for k in ids})
+    return set(members)
+
+
+@pytest.mark.parametrize("degrees, expected", [
+    ((0, 15, 32), {("a", "b", "c")}),
+    ((0, 20, 50), {("a", "b"), ("c",)}),
+])
+def test_reconcile_requires_all_pairs_and_checks_entire_union(degrees, expected):
+    rows = angles(*degrees)
+    assert partition(session().propose(request(rows, mode="incremental"))) == {("a",), ("b",), ("c",)}
+    for order in permutations(rows.items()):
+        sample = request(dict(order))
+        result = session().propose(sample)
+        assert partition(result) == expected
+        limited = replace(sample, constraints=gallery.Constraints(separations=(("a", "c"),)))
+        assert partition(session().propose(limited)) == {("a", "b"), ("c",)}
+
+
+def test_linkage_equal_burst_pair_mass_even_when_repeated():
+    for repeats in (1, 10):
+        rows = {"y": face("y", .72), "z": face("z", .72)}
+        for i in range(repeats):
+            for name, value in (("x", .99), ("w", .69)):
+                key = f"{name}{i}"
+                rows[key] = replace(face(key, value), burst="X")
+        owner = gallery.Constraints(links=tuple(("y", k) for k in rows if k != "y"))
+        sample = request(rows | {"q": face("q")}, constraints=owner)
+        assert partition(session().propose(sample)) == {tuple(sorted(rows)), ("q",)}
+        accepted = session((("linkage", .75),) + THRESHOLDS[1:]).propose(sample)
+        assert partition(accepted) == {tuple(sorted(sample.rows))}
+        evidence, = accepted.groups[0].scores
+        assert evidence.kind == "linkage" and evidence.score == pytest.approx(.76)
+
+
+def test_c3_replay_and_correct_without_stale_or_weak_bridge():
+    rows = {f"b{i}": replace(row, photo="B", burst="B")
+            for i, row in enumerate(angles(0, 2, 4).values(), 1)}
+    rows["w"] = face("w", tier="weak")
+    hints = tuple(Pair(first=a, second=b, kind=kind) for a, b, kind in (
+        ("b1", "b2", "possible-repeat"), ("b1", "b3", "distinct"), ("b2", "b3", "distinct"),
+    ))
+    sample = request(rows, pairs=hints)
+    late = session().propose(sample)
+    assert late.unassigned == ("b1", "b2", "b3", "w")
+    assert all("possible-repeat" in late.review[k] for k in ("b1", "b2"))
+    corrected = replace(sample, revision="r2", constraints=gallery.Constraints(
+        links=(("b1", "b2"),), separations=(("b1", "b3"),),
+    ))
+    provider = session()
+    for order in permutations(rows.items()):
+        result = provider.propose(replace(corrected, rows=dict(order)))
+        assert result.revision == "r2" and late.revision != result.revision
+        assert partition(result) == {("b1", "b2"), ("b3",), ("w",)}
+        assert result.groups[0].exemplars == ("b1",)
+        assert "possible-repeat" not in result.review.get("b1", ())
+    assert provider.propose(sample) == late
+    linked = replace(corrected, constraints=gallery.Constraints(links=(("b1", "b3"),)))
+    assert ("b1", "b3") in partition(provider.propose(linked))
+
+
+def test_unconstrained_linkage_distances_against_scipy():
+    from scipy.cluster.hierarchy import linkage
+
+    rows = angles(0, 7, 18)
+    distances = [1 - math.cos(math.radians(x)) for x in (7, 18, 11)]
+    expected = linkage(distances, method="average")[:, 2]
+    result = session().propose(request(rows))
+    group, = result.groups
+    assert [1 - s.score for s in group.scores] == pytest.approx(expected, abs=1e-7)
+
+
+def test_missing_branches_and_inspection_tiers_survive_even_inside_owner_links():
+    rows = angles(0, 5, 6, 8)
+    rows["b"] = replace(rows["b"], vectors={})
+    rows["c"] = replace(rows["c"], tier="uncertain")
+    rows["d"] = replace(rows["d"], tier="unusable")
+    result = session().propose(request(rows, constraints=gallery.Constraints(links=(("a", "b"),))))
+    assert partition(result) == {("a", "b"), ("c",), ("d",)}
+    assert result.groups[0].exemplars == ("a",)
+    assert result.review == {"b": ("missing-branch",), "c": ("uncertain",), "d": ("unusable",)}
+    assert (result.coverage.total, result.coverage.ineligible) == (4, 3)
+
+
+def test_all_separation_graphs_on_three_vertices():
+    # Independently enumerate feasible partitions, richest first, strongest
+    # pair first among ties. For these angles every pair and mean clears .8.
+    partitions = [
+        {("a", "b", "c")}, {("a", "b"), ("c",)}, {("b", "c"), ("a",)},
+        {("a", "c"), ("b",)}, {("a",), ("b",), ("c",)},
+    ]
+    edges = (("a", "b"), ("b", "c"), ("a", "c"))
+    for mask in range(8):
+        forbidden = tuple(edge for i, edge in enumerate(edges) if mask & 1 << i)
+        expected = next(p for p in partitions if not any(
+            x in group and y in group for x, y in forbidden for group in p
+        ))
+        sample = request(angles(0, 5, 14), constraints=gallery.Constraints(separations=forbidden))
+        assert partition(session().propose(sample)) == expected
+
+
+def test_unknown_burst_is_tentative_and_single_event_cannot_seed():
+    rows = {k: replace(face(k), burst="event") for k in "ab"}
+    assert partition(session().propose(request(rows))) == {("a",), ("b",)}
+    unknown = {k: replace(row, burst=None) for k, row in rows.items()}
+    result = session().propose(request(unknown))
+    assert partition(result) == {("a", "b")}
+    assert all("unconfirmed-event" in result.review[k] for k in rows)
+    # Two people in one event can each find their own other event.
+    shared = rows | {"c": face("c"), "d": face("d", -1), "b": replace(face("b", -1), burst="event")}
+    assert partition(session().propose(request(shared))) == {("a", "c"), ("b", "d")}
+
+
+def test_near_boundary_all_pair_mean_includes_non_neighbors():
+    rows = angles(0, 3, 10, 25, 30, 55)
+    owner = gallery.Constraints(links=(("a", "b"), ("a", "c"), ("d", "e"), ("e", "f")))
+    sample = request(rows, constraints=owner)
+    vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
+    expected = math.fsum(math.sumprod(vectors[a], vectors[b]) for a in "abc" for b in "def") / 9
+    for delta in (-1e-13, 1e-13):
+        provider = session((("linkage", expected + delta),) + THRESHOLDS[1:])
+        result = provider.propose(sample)
+        if delta < 0:
+            assert partition(result) == {tuple("abcdef")}
+            assert result.groups[0].scores[0].score == pytest.approx(expected, abs=1e-15)
+        else:
+            assert partition(result) == {tuple("abc"), tuple("def")}
+
+
+def test_no_provisional_teaching_or_cross_component_exclusion_bypass():
+    prototypes = {"P": ("u", "v")}
+    rows = {"u": face("u"), "v": face("v"), "z": face("z", .84),
+            "a": face("a", .99, "weak"), "b": face("b", .99, "weak"),
+            "c": face("c", .73, "weak")}
+    # z and c are closer to each other than c to either confirmed example.
+    sample = request(rows, prototypes=prototypes, constraints=known(
+        prototypes, separations=(("a", "z"), ("b", "a")),
+    ))
+    result = session().propose(sample)
+    assert membership(result) == {"P": ("b", "u", "v", "z")}
+    assert result.unassigned == ("a", "c") and result.groups[0].exemplars == ("u", "v")
+    assert result.review["a"] == ("excluded",)
+    # A previous guess cannot be declared a prototype without owner confirmation.
+    assert session().propose(replace(sample, prototypes={"P": ("z",)})).status == "invalid-input"
+    weak_only = request({key: rows[key] for key in "abc"})
+    assert session().propose(weak_only).unassigned == ("a", "b", "c")
+
+
+def test_ambiguous_clear_and_disputed_linked_queries_stay_out_of_discovery():
+    prototypes = {"P": ("a", "b"), "Q": ("c", "d")}
+    rows = angles(0, 1, 60, 61)
+    rows.update(q=face("q", math.cos(math.radians(30))), r=face("r", math.cos(math.radians(30))),
+                s=face("s"), t=face("t", .5))
+    sample = request(rows, prototypes=prototypes, constraints=known(prototypes, links=(("s", "t"),)))
+    result = session().propose(sample)
+    assert result.unassigned == ("q", "r")
+    assert partition(result) == {("a", "b"), ("c", "d"), ("s", "t"), ("q",), ("r",)}
+    assert result.review["s"] == result.review["t"] == ("competing-people",)
+    assert result.review["q"] == result.review["r"] == ("margin",)
+
+
+def test_threshold_and_next_float_compare_against_direct_pair_mean():
+    from random import Random
+
+    generator = Random(4373)
+    owner = gallery.Constraints(links=(("a", "b"), ("b", "c"), ("d", "e")))
+    for _ in range(12):
+        rows = {}
+        for key in "abcde":
+            angle = math.radians(generator.uniform(-18., 18.))
+            vector = struct.pack("<ff", math.cos(angle), math.sin(angle))
+            rows[key] = replace(face(key), vectors={"x": vector})
+        vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
+        expected = math.fsum(math.sumprod(vectors[a], vectors[b]) for a in "abc" for b in "de") / 6
+        sample = request(rows, constraints=owner)
+        accepted = session((("linkage", expected),) + THRESHOLDS[1:]).propose(sample)
+        assert partition(accepted) == {tuple("abcde")}
+        assert accepted.groups[0].scores[0].score == expected
+        higher = math.nextafter(expected, math.inf)
+        refused = session((("linkage", higher),) + THRESHOLDS[1:]).propose(sample)
+        assert partition(refused) == {tuple("abc"), tuple("de")}
+
+
+def test_close_linkage_competitors_use_direct_scores_then_id():
+    from random import Random
+
+    generator = Random(4373)
+    owner = gallery.Constraints(links=(("a", "b"), ("b", "c")), separations=(("d", "e"),))
+    for _ in range(5):
+        rows = {}
+        for key in "abc":
+            angle = math.radians(generator.uniform(-18., 18.))
+            vector = struct.pack("<ff", math.cos(angle), math.sin(angle))
+            rows[key] = replace(face(key), vectors={"x": vector})
+    rows.update(d=face("d"), e=replace(face("e"), vectors={"x": struct.pack("<ff", 1., 2**-50)}))
+    for order in (rows, dict(reversed(rows.items()))):
+        result = session().propose(request(order, constraints=owner))
+        assert partition(result) == {tuple("abcd"), ("e",)}
+        assert result.groups[0].scores[0].score == .9938273429870605
+
+
+def test_invalid_prototypes_hints_policy_bindings_and_vectors_fail_atomically():
+    rows = angles(0, 5)
+    sample = request(rows, constraints=gallery.Constraints(memberships=(("a", "P"),)))
+    for changes in (
+        dict(mode="automatic"), dict(profile="stale"), dict(revision=""),
+        dict(pairs=(Pair(first="a", second="b", kind="distinct"),)),
+        dict(rows={"missing": replace(face("b"), vectors={"x": b"private"})}),
+        dict(rows={"bad": replace(face("a"), vectors={"x": struct.pack("<ff", math.nan, 0.)})}),
+        dict(prototypes={"P": ("b",)}), dict(prototypes={"P": ("a", "a")}),
+        dict(prototypes={"P": ("a",)}, rows={"a": face("a", tier="weak")}),
+        dict(prototypes={"P": ("a",)}, rows={"a": replace(face("a"), vectors={})}),
+        dict(prototypes={"other": ("a",)}), dict(prototypes={"P": []}),
+    ):
+        result = session().propose(replace(sample, **changes))
+        assert result.status == "invalid-input"
+        assert not hasattr(result, "groups") and "private" not in repr(result)
+
+
+def test_late_cancellation_resource_and_probe_failures_are_bounded_and_retryable(monkeypatch):
+    import weakref
+    import gc
+
+    from gpu_accelerated_face_detection import _proposals
+
+    class Rows(dict):
+        pass
+
+    rows = Rows({"private" + str(i): face(str(i)) for i in range(10)})
+    borrowed = weakref.ref(rows)
+    sample = request(rows)
+    calls = []
+
+    def probe():
+        calls.append(True)
+        if len(calls) == when:
+            if error:
+                raise error("private")
+            return True
+        return False
+
+    when = None
+    provider = session(cancelled=probe)
+    control = provider.propose(sample)
+    assert len(control.groups[0].members) == len(rows)
+    assert "private" not in repr(control) + repr(control.groups[0]) + repr(control.groups[0].scores)
+    for when in (1, len(calls) // 2):
+        for error, status in ((None, "cancelled"), (MemoryError, "resource-limit"), (ValueError, "failed")):
+            calls.clear()
+            result = provider.propose(sample)
+            assert result.status == status and not hasattr(result, "groups")
+            assert "private" not in repr(result)
+    when = None
+    assert provider.propose(sample) == control
+    ready = []
+    publish = _proposals._result
+
+    def observe(*args):
+        complete = publish(*args)
+        ready.append(True)
+        return complete
+
+    monkeypatch.setattr(_proposals, "_result", observe)
+    cancelled = session(cancelled=lambda: bool(ready)).propose(sample)
+    assert ready and cancelled.status == "cancelled" and not hasattr(cancelled, "groups")
+    del sample, rows
+    gc.collect()
+    assert borrowed() is None
+
+
+def test_repeated_burst_does_not_displace_two_supporting_events_or_teach_future_calls():
+    provider = session()
+    for count in (1, 20):
+        keys = tuple(f"a{i}" for i in range(count))
+        prototypes = {"P": keys + ("x", "y"), "Q": ("b", "c")}
+        rows = {k: replace(face(k, .72), burst="burst") for k in keys}
+        rows.update(x=face("x", .94), y=face("y", .95), b=face("b", .88), c=face("c", .86),
+                    q=face("q", tier="weak"))
+        sample = request(rows, prototypes=prototypes, constraints=known(prototypes), mode="incremental")
+        result = provider.propose(sample)
+        assert membership(result)["P"] == tuple(sorted((*keys, "q", "x", "y")))
+        assert result.groups[0].exemplars == ("a0", "x", "y")
+        assert provider.propose(request({"q": rows["q"]})).unassigned == ("q",)
+
+
+def test_policy_fusion_is_shared_with_ranking_and_never_renormalizes():
+    provider = package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=2), Space(id="y", dimension=2)),
+        policy=Policy(id="p", weights=(("x", .75), ("y", .25)), thresholds=THRESHOLDS),
+    )
+    rows = {k: replace(face(k), vectors={"x": face(k, .95).vectors["x"],
+                                       "y": face(k, .55).vectors["x"]}) for k in "ab"}
+    rows.update(q=replace(face("q"), vectors={"x": face("q").vectors["x"], "y": face("q").vectors["x"]}),
+                missing=face("missing"))
+    prototypes = {"P": ("a", "b")}
+    result = provider.propose(request(rows, prototypes=prototypes, constraints=known(prototypes)))
+    assert membership(result) == {"P": ("a", "b", "q")}
+    assert result.groups[0].scores[0].score == pytest.approx(.85)
+    assert result.unassigned == ("missing",) and result.review["missing"] == ("missing-branch",)
+
+
+@pytest.mark.parametrize("runner", [2**-54, 2**-149, 0., -(2**-54), -(2**-149)])
+def test_positive_runner_below_cutoff_can_defeat_a_unit_margin(runner):
+    # The exact gap from 1 is below one iff the stored runner is positive.
+    provider = session(THRESHOLDS[:2] + (("margin", 1.), ("support", 2)))
+    prototypes = {"P": ("a", "b"), "Q": ("c", "d")}
+    rows = {k: face(k) for k in "abq"}
+    rows.update(c=face("c", runner), d=face("d", runner))
+    result = provider.propose(request(rows, prototypes=prototypes, constraints=known(prototypes)))
+    if runner > 0:
+        assert result.unassigned == ("q",) and result.review["q"] == ("margin",)
+    else:
+        assert membership(result)["P"] == ("a", "b", "q")

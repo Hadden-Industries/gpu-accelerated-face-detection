@@ -17,7 +17,7 @@ from .analysis import (
     FailureStage, FailureStatus, Geometry, MissingReason, Observation, Pair, QualityCues,
     QualityTier, Reembedding, ReembedRequest,
 )
-from .gallery import RankFailure, Ranking, RankRequest
+from .gallery import Proposal, ProposeFailure, ProposeRequest, RankFailure, Ranking, RankRequest
 
 if TYPE_CHECKING:
     from ._reference import Reference
@@ -282,7 +282,7 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
 
 
 def _failure(
-    error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank"],
+    error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank", "propose"],
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
     if isinstance(error, (CancelledError, AsyncCancelledError)):
@@ -398,10 +398,17 @@ class _Session:
 
     def rank(self, request: RankRequest) -> Ranking | RankFailure:
         """No numerical comparison provider was selected."""
-        bindings = _rank_bindings(request, self._description)
+        bindings = _gallery_bindings(request, self._description, RankRequest, RankFailure)
         if isinstance(bindings, RankFailure):
             return bindings
         return RankFailure(**bindings, status="unavailable", reason="rank-unavailable")
+
+    def propose(self, request: ProposeRequest) -> Proposal | ProposeFailure:
+        """No proposal policy was selected."""
+        bindings = _gallery_bindings(request, self._description, ProposeRequest, ProposeFailure)
+        if isinstance(bindings, ProposeFailure):
+            return bindings
+        return ProposeFailure(**bindings, status="unavailable", reason="propose-unavailable")
 
     def _run(self, request, expected):
         """Share operation admission, pixel lifetime and bounded failure reporting."""
@@ -456,23 +463,25 @@ def _request_bindings(request: object, field: Literal["photo", "revision"]) -> d
     """Echo common plain strings from known records only, even on a wrong call."""
     bindings = {"token": "", "profile": "", field: ""}
     kind = type(request)
-    if kind is AnalyzeRequest or kind is ReembedRequest or kind is RankRequest:
+    if kind is AnalyzeRequest or kind is ReembedRequest or kind is RankRequest or kind is ProposeRequest:
         for name in bindings:
             value = getattr(request, name, "")
-            # Pixel failures echo plain strings. Ranking echoes only valid IDs.
+            # Pixel failures echo plain strings. Gallery calls echo only valid IDs.
             if type(value) is str and (field == "photo" or _identifier(value)):
                 bindings[name] = value
     return bindings
 
 
-def _rank_bindings(request: RankRequest, description: Description) -> dict[str, str] | RankFailure:
+def _gallery_bindings[T](
+    request, description: Description, expected: type, failure: type[T],
+) -> dict[str, str] | T:
     """Check known bindings before provider availability or gallery access."""
     bindings = _request_bindings(request, "revision")
     if (
-        type(request) is not RankRequest or not all(bindings.values())
+        type(request) is not expected or not all(bindings.values())
         or not _identifier(request.policy)
         or (description.profile is not None and bindings["profile"] != description.profile)
         or (description.policy is not None and request.policy != description.policy.id)
     ):
-        return RankFailure(**bindings, status="invalid-input", reason="request-binding")
+        return failure(**bindings, status="invalid-input", reason="request-binding")
     return bindings

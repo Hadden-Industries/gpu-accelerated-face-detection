@@ -124,3 +124,99 @@ class RankFailure(_RankBinding):
 
     status: FailureStatus
     reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class ProposeRequest:
+    """Keep the scoped revision and mappings stable until return.
+
+    Supply one photo ID per distinct original after copy and pass deduplication.
+    Prototypes select clear, complete owner-confirmed observations by person.
+    Supply a nonempty tuple for each represented person. A person omitted
+    from prototypes is preserved without attracting any new assignments.
+    Only the least ID per reliable burst represents that person. Unknown
+    burst IDs may affect similarity, never the independent support count.
+    Incremental rows include the additions and applicable established evidence.
+    Only reconcile discovers anonymous groups among unmatched clear rows.
+    """
+
+    token: str
+    profile: str
+    revision: str
+    policy: str
+    rows: Mapping[str, GalleryRow]
+    mode: Literal["incremental", "reconcile"]
+    prototypes: Mapping[str, tuple[str, ...]]
+    pairs: tuple[Pair, ...] = ()
+    constraints: Constraints = Constraints()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Evidence:
+    """Attachment scores a query against its best exemplar. Linkage scores
+    two cores identified by real representatives at the time of the join.
+    Replay linkage in order from owner components to recover each operand.
+    """
+
+    first: str = field(repr=False)
+    second: str = field(repr=False)
+    score: float
+    kind: Literal["attachment", "linkage"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class Group:
+    """All members, including owner links. Only the host can confirm a proposal.
+
+    Person is a supplied ID or None. Anonymous exemplars illustrate the proposal
+    and confer no authority on future calls. Owner links have no inferred score.
+    """
+
+    person: str | None
+    members: tuple[str, ...]
+    exemplars: tuple[str, ...]
+    scores: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ProposalBinding:
+    """Echo valid opaque bindings or empty strings for malformed fields."""
+
+    token: str = field(repr=False)
+    profile: str = field(repr=False)
+    revision: str = field(repr=False)
+    operation: Literal["propose"] = field(default="propose", init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProposalCoverage:
+    """Total scoped observations and those unable to contribute similarity."""
+
+    total: int
+    ineligible: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Proposal(_ProposalBinding):
+    """Groups and unassigned partition the rows. Review can flag either set.
+
+    Review reasons identify quality or missing branches, possible repeats,
+    unknown events, insufficient support, competing people, narrow margins,
+    unavailable examples, low scores, same-photo conflicts or exclusions.
+    All thresholds are inclusive, except a tie between people always defers.
+    The host must discard stale results and confirm observations individually.
+    """
+
+    groups: tuple[Group, ...] = field(repr=False)
+    unassigned: tuple[str, ...] = field(repr=False)
+    review: Mapping[str, tuple[str, ...]] = field(repr=False)
+    coverage: ProposalCoverage
+    status: Literal["ok"] = field(default="ok", init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProposeFailure(_ProposalBinding):
+    """Bounded refusal without partial assignments."""
+
+    status: FailureStatus
+    reason: str

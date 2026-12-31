@@ -1,4 +1,4 @@
-"""Exhaustive single-query CPU comparison of immutable stored FP32 vectors."""
+"""Gallery validation, shared FP32 comparison and exhaustive single-query ranking."""
 
 import heapq
 import math
@@ -10,7 +10,7 @@ from types import MappingProxyType
 
 from ._constraints import exclusions
 from ._profile import _identifier
-from ._session import _failure, _rank_bindings, _resource_kind, _valid_tier, _validate_pairs, _vectors
+from ._session import _failure, _gallery_bindings, _resource_kind, _valid_tier, _validate_pairs, _vectors
 from .analysis import Description
 from .gallery import (
     Coverage, GalleryRow, Match, PhotoHit, Query, RankFailure, Ranking, RankRequest,
@@ -24,13 +24,27 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
         type(query) is not Query or not _identifier(query.observation) or not _identifier(query.photo)
         or type(request.limit) is not int or request.limit <= 0
         or type(request.offset) is not int or request.offset < 0
-        or not isinstance(request.rows, Mapping)
     ):
         raise ValueError
     vectors = _vectors(query.vectors, dimensions)
+    photos = {query.observation: query.photo}
+    rows = _rows(request, dimensions, check, photos)
+    if query.observation in rows:
+        row = rows[query.observation]
+        # Each side can supply a different subset. Only the query drives scoring.
+        if row.photo != query.photo or any(
+            row.vectors[space] != vectors[space] for space in row.vectors.keys() & vectors.keys()
+        ):
+            raise ValueError
+    return vectors, rows, exclusions(request.constraints, photos, query.observation, check)
+
+
+def _rows(request, dimensions, check, photos):
+    """Detach gallery rows and validate hints against the combined photo scope."""
+    if not isinstance(request.rows, Mapping):
+        raise ValueError
     expected = len(request.rows)
     rows = {}
-    photos = {query.observation: query.photo}
     for key in request.rows:
         check()
         if not _identifier(key) or key in rows:
@@ -42,24 +56,39 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
         ):
             raise ValueError
         payloads = _vectors(row.vectors, dimensions)
-        # Each side can supply a different subset. Only the query drives scoring.
-        if key == query.observation and (
-            row.photo != query.photo
-            or any(payloads[space] != vectors[space] for space in payloads.keys() & vectors.keys())
-        ):
-            raise ValueError
         rows[key] = GalleryRow(photo=row.photo, tier=row.tier, vectors=payloads, burst=row.burst)
         photos[key] = row.photo
     if len(rows) != expected:
         raise ValueError
     _validate_pairs(request.pairs, photos, check)
-    if any(photos[p.first] != photos[p.second] for p in request.pairs):
-        raise ValueError
-    return vectors, rows, exclusions(request.constraints, photos, query.observation, check)
+    for pair in request.pairs:
+        check()
+        if photos[pair.first] != photos[pair.second]:
+            raise ValueError
+    return rows
+
+
+def _ineligible(row, weights):
+    """Explain why a row cannot contribute any similarity evidence."""
+    if any(space not in row.vectors for space, _ in weights):
+        return "missing-branch"
+    if row.tier in ("uncertain", "unusable"):
+        return row.tier
+    return None
 
 
 def _decode(payload: bytes) -> tuple[float, ...]:
     return struct.unpack(f"<{len(payload) // 4}f", payload)
+
+
+def _dot(left, right, weights):
+    """Score ordered decoded branches without renormalizing either operand."""
+    score = math.fsum(
+        weight * math.sumprod(left[key], right[key]) for key, weight in weights
+    )
+    if not math.isfinite(score):
+        raise ValueError
+    return score
 
 
 def _score_block(candidates, start, stop, branches, check):
@@ -68,10 +97,8 @@ def _score_block(candidates, start, stop, branches, check):
     for index in range(start, stop):
         check()
         vectors = candidates[index][1].vectors
-        score = math.fsum(
-            weight * math.sumprod(query, _decode(vectors[branch]))
-            for branch, query, weight in branches
-        )
+        query, weights = branches
+        score = _dot(query, {key: _decode(vectors[key]) for key, _ in weights}, weights)
         scores.append(score)
     return scores
 
@@ -98,7 +125,7 @@ def _page(best, passing, request, check):
 
 def _compare(request, vectors, rows, blocked, policy, block_size, check, bindings):
     """Apply the optional inclusive policy cutoff to individual face scores."""
-    branches = [(key, _decode(vectors[key]), weight) for key, weight in policy.weights]
+    branches = ({key: _decode(vectors[key]) for key, _ in policy.weights}, policy.weights)
     cutoff = dict(policy.thresholds).get("cutoff", -math.inf)
     candidates = []
     ineligible = {}
@@ -107,10 +134,8 @@ def _compare(request, vectors, rows, blocked, policy, block_size, check, binding
         check()
         if row.photo == request.query.photo or key in blocked:
             excluded += 1
-        elif any(space not in row.vectors for space, _ in policy.weights):
-            ineligible[key] = "missing-branch"
-        elif row.tier in ("uncertain", "unusable"):
-            ineligible[key] = row.tier
+        elif reason := _ineligible(row, policy.weights):
+            ineligible[key] = reason
         else:
             candidates.append((key, row))
 
@@ -157,18 +182,8 @@ def _compare(request, vectors, rows, blocked, policy, block_size, check, binding
     )
 
 
-def rank(
-    request: RankRequest, description: Description, dimensions: dict[str, int],
-    block_size: int, cancelled: Callable[[], bool] | None,
-) -> Ranking | RankFailure:
-    """Check all caller data before scoring. Never publish partial results."""
-    bindings = _rank_bindings(request, description)
-    if isinstance(bindings, RankFailure):
-        return bindings
-    policy = description.policy
-    if policy is None:
-        return RankFailure(**bindings, status="invalid-input", reason="request-binding")
-
+def _probe(cancelled):
+    """Keep caller cancellation probe exceptions separate from input defects."""
     def check() -> None:
         if cancelled is None:
             return
@@ -176,9 +191,23 @@ def rank(
             if cancelled():
                 raise CancelledError
         except (ValueError, KeyError, TypeError, OverflowError):
-            # The probe can run inside validation. Its errors aren't input defects.
             raise RuntimeError from None
+    return check
 
+
+def rank(
+    request: RankRequest, description: Description, dimensions: dict[str, int],
+    block_size: int, cancelled: Callable[[], bool] | None,
+) -> Ranking | RankFailure:
+    """Check all caller data before scoring. Never publish partial results."""
+    bindings = _gallery_bindings(request, description, RankRequest, RankFailure)
+    if isinstance(bindings, RankFailure):
+        return bindings
+    policy = description.policy
+    if policy is None:
+        return RankFailure(**bindings, status="invalid-input", reason="request-binding")
+
+    check = _probe(cancelled)
     try:
         check()
         try:
