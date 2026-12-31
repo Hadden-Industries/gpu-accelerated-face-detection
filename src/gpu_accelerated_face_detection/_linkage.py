@@ -9,9 +9,10 @@ from ._ranking import _dot
 from .gallery import Evidence
 
 
-def _has_independent_event(left, right):
-    """At least one orientation needs an event absent from the other core."""
-    return left.keys() != right.keys()
+def _event(key, rows):
+    """Keep unknown events distinct for tentative support."""
+    burst = rows[key].burst
+    return burst, None if burst else key
 
 
 def _slots(cores, rows, contributing, check):
@@ -78,14 +79,16 @@ def _nominate(representatives, rows, bursts, contributing, score, check):
             check()
             if source == target or source.conflict(target):
                 continue
-            if not _has_independent_event(bursts[source], bursts[target]):
+            if bursts[source].keys() == bursts[target].keys():
                 continue
             choice = None
             for first in representatives[source]:
+                shared = _event(first, rows) in bursts[target]
                 for second in representatives[target]:
                     check()
-                    event = rows[second].burst
-                    if event and event == rows[first].burst:
+                    # The pair must survive dropping shared events from
+                    # at least one side, even for two different bursts.
+                    if shared and _event(second, rows) in bursts[source]:
                         continue
                     candidate = (-score(first, second), second, first)
                     if choice is None or candidate < choice:
@@ -113,8 +116,7 @@ def _bursts(keys, rows, check):
     bursts = {}
     for key in keys:
         check()
-        event = rows[key].burst
-        bursts.setdefault((event, None if event else key), []).append(key)
+        bursts.setdefault(_event(key, rows), []).append(key)
     return bursts
 
 
@@ -274,6 +276,46 @@ def _score_uniform(contenders, floor, uniform, bursts, score, exact, check):
             exact[left, right] = _uniform_minimum(bursts[left], bursts[right], total, costs, check)
 
 
+class _DisjointScores:
+    """Reuse only the numerical reduction for disjoint edges in one round.
+
+    Both fsum levels are insensitive to permutation. Preserve multiplicity
+    within and across events, including the divisors at both levels. Intern
+    each live core once so edge keys never rescan a growing common endpoint.
+    """
+
+    def __init__(self, bursts, contributing, check):
+        self.bursts = bursts
+        self.contributing = contributing
+        self.check = check
+        self.shapes = {}
+        self.tokens = {}
+        self.scores = {}
+
+    def _token(self, core):
+        if core not in self.tokens:
+            events = Counter()
+            for batch in self.bursts[core].values():
+                vectors = Counter()
+                for key in batch:
+                    self.check()
+                    vectors[self.contributing[key]] += 1
+                events[frozenset(vectors.items())] += 1
+            shape = frozenset(events.items())
+            self.tokens[core] = self.shapes.setdefault(shape, len(self.shapes))
+        return self.tokens[core]
+
+    def score(self, left, right, score):
+        """Symmetric dots and full reductions permit swapping endpoints."""
+        a, b = self._token(left), self._token(right)
+        key = min(a, b), max(a, b)
+        if key not in self.scores:
+            self.scores[key] = _linkage(
+                self.bursts[left].values(), self.bursts[right].values(), score, self.check,
+            )
+        return self.scores[key]
+
+
 def _linkage(left, right, score, check):
     """Stream direct reference dots in two reductions, including nonedges."""
     def pairs(first, second):
@@ -297,8 +339,9 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     cross pair directly at most three times. Ordinary work is O(N²D),
     space O(ND) plus constraints. New bounds scan the smaller event
     set per edge, at most N events across a merged core's neighbors.
-    Cache only live scalar estimates and scores. Indistinguishable
-    contenders can still require extra direct reductions or a product
+    Cache live scalar estimates and scores. Disjoint contenders share
+    identical reductions within a round. Distinct near ties or overlaps
+    can still require extra direct reductions or a product
     of distinct size counts per distinct uniform bucket each round.
     The lowest direct mean across supported comparisons sets
     admission, priority and published evidence, with ID breaking ties.
@@ -348,15 +391,21 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             contenders.append((left, right, upper))
             floor = max(floor, lower)
         _score_uniform(contenders, floor, uniform, bursts, score, exact, check)
+        disjoint = _DisjointScores(bursts, contributing, check)
         best = None
         for left, right, upper in contenders:
             check()
             if upper < floor:
                 continue
             if (left, right) not in exact:
-                exact[left, right] = _direct_minimum(
-                    (bursts[left], bursts[right]), bounds[left, right], guard, score, check,
-                )
+                estimates = bounds[left, right]
+                # Only disjoint edges have just the full comparison.
+                if len(estimates) == 1:
+                    exact[left, right] = disjoint.score(left, right, score)
+                else:
+                    exact[left, right] = _direct_minimum(
+                        (bursts[left], bursts[right]), estimates, guard, score, check,
+                    )
             value = exact[left, right]
             order = (-value, left.clear[0], right.clear[0])
             if value >= cutoff and (best is None or order < best):

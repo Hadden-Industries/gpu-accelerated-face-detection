@@ -216,25 +216,38 @@ def partition(result):
     return set(members)
 
 
-def test_identical_event_sets_cannot_displace_independent_neighbors():
+@pytest.mark.parametrize("pairs, extra", [
+    ("a", None), ("abc", None), ("abc", 90), ("abc", 75), ("abc", 105), ("abc", 3),
+])
+def test_shared_events_cannot_displace_independent_neighbors(pairs, extra):
     provider = session()
-    for pairs in (("a",), ("a", "b", "c")):
-        rows = {k: face(k, math.cos(math.radians(angle))) for k, angle in (("q", 10), ("z", 40))}
-        for angle, name in enumerate(pairs):
-            for event in "12":
-                key = name + event
-                rows[key] = replace(face(key, math.cos(math.radians(angle))), burst=event)
-        owner = gallery.Constraints(
-            links=tuple((name + "1", name + "2") for name in pairs),
-            separations=tuple((k, name + "1") for name in pairs for k in ("z" if name == "a" else "qz")),
-        )
-        sample = request(rows, constraints=owner)
-        result = provider.propose(sample)
+    rows = {k: face(k, math.cos(math.radians(angle))) for k, angle in (("q", 10), ("z", 40))}
+    for angle, name in enumerate(pairs):
+        for event in "12":
+            key = name + event
+            rows[key] = replace(face(key, math.cos(math.radians(angle))), burst=event)
+    links = [(name + "1", name + "2") for name in pairs]
+    if extra is not None:
+        for name in pairs[1:]:
+            key = name + "3"
+            rows[key] = replace(face(key, math.cos(math.radians(extra))), burst="3")
+            links.append((name + "1", key))
+    owner = gallery.Constraints(
+        links=tuple(links),
+        separations=tuple((k, name + "1") for name in pairs for k in ("z" if name == "a" else "qz")),
+    )
+    sample = request(rows, constraints=owner)
+    result = provider.propose(sample)
+    # Only the close third event should win a nomination over q.
+    if extra == 3:
+        assert ("a1", "a2", "b1", "b2", "b3") in partition(result)
+        assert ("q", "z") in partition(result)
+    else:
         assert ("a1", "a2", "q") in partition(result)
         assert result.groups[0].scores[0].score == pytest.approx(math.cos(math.radians(10)))
-        assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
-            owner, links=owner.links[::-1], separations=owner.separations[::-1],
-        ))) == result
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
+        owner, links=owner.links[::-1], separations=owner.separations[::-1],
+    ))) == result
 
 
 @pytest.mark.parametrize("middle, last, joined", [
@@ -352,8 +365,11 @@ def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
     assert 0 < max(forward, calls) <= 5 * len(rows)**2
 
 
-@pytest.mark.parametrize("linked, repeated", [(False, False), (True, False), (True, True)])
-def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, linked, repeated):
+@pytest.mark.parametrize("linked, repeated, outlier", [
+    (False, False, False), (True, False, False), (True, True, False),
+    (False, False, True), (True, False, True),
+])
+def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, repeated, outlier):
     from gpu_accelerated_face_detection import _proposals
 
     provider = package.open_gallery_reference(
@@ -366,7 +382,13 @@ def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, link
     }) for i in range(size)}
     if repeated:
         rows["1"] = replace(rows["1"], burst="0")
-    owner = gallery.Constraints(links=(("0", "1"),) if linked else ())
+    links = (("0", "1"),) if linked else ()
+    if outlier:
+        # Every cross dot is still one. Only the growing core is nonuniform.
+        rows["0"] = replace(rows["0"], vectors=rows["0"].vectors | {"x": struct.pack("<ff", 1., 2**-13)})
+        if linked:
+            links = tuple((str(i), str(i + 1)) for i in range(0, size, 2))
+    owner = gallery.Constraints(links=links)
     direct = _proposals._dot
     calls = 0
 
@@ -380,7 +402,7 @@ def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, link
     assert partition(result) == {tuple(sorted(rows))}
     assert all(item.score == 1. for item in result.groups[0].scores)
     assert calls <= 2 * size**2
-    constant = {key: replace(row, vectors=rows["0"].vectors) for key, row in rows.items()}
+    constant = {key: replace(row, vectors=rows["1"].vectors) for key, row in rows.items()}
     calls = 0
     assert provider.propose(request(constant, constraints=owner)) == result
     assert calls <= 2 * size**2
