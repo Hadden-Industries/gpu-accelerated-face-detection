@@ -141,6 +141,55 @@ Run `python -I -B -m gpu_accelerated_face_detection.examples` offline.
   memory. The host owns persistent IDs, duplicate imports, disconnected
   sources, stale-result rejection, recovery and package absence (C5).
 
+## Optional CUDA ranking
+
+Use the README's separate Windows x64 CPython 3.15.3 environment. Install
+the verified base wheel first, then its adjacent `cuda-win-amd64-cp315.txt`
+resource with `uv pip install --offline --no-index --find-links .\wheelhouse
+--only-binary :all: --require-hashes -r <lock-path>` in that environment.
+Review NVIDIA terms before obtaining CUDA Toolkit 13.2.2, cuDNN 9.28.1.4
+and cuSPARSELt 0.8.1.post1. Source torch 2.16.0+cu132 from the PyTorch
+cu132 index and the other 24 pinned wheels from PyPI.
+
+Save this as `smoke.py` and run `& $python -I -B .\smoke.py` from the
+README's PowerShell session. Use a disposable local process because CUDA
+Pathfinder can amend the child's PATH. Preload torch explicitly and keep
+IEEE precision throughout. Leave `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` and
+`NVIDIA_TF32_OVERRIDE` unset or zero.
+
+```python
+import struct
+import torch
+from gpu_accelerated_face_detection import analysis, gallery, open_gallery_cuda
+
+torch.backends.cuda.matmul.fp32_precision = "ieee"
+session = open_gallery_cuda(
+    profile="single-1", spaces=(analysis.Space(id="x", dimension=2),),
+    policy=analysis.Policy(id="test-1", weights=(("x", 1.0),), thresholds=()),
+)
+info = session.describe()
+if info.operations != ("rank",) or info.providers != ("torch-cuda:0-float32", "cpu-float64"):
+    raise SystemExit("CUDA ranking unavailable")
+v = {"x": struct.pack("<ff", 1, 0)}
+result = session.rank(gallery.RankRequest(
+    token="t", profile="single-1", revision="r", policy="test-1", limit=1,
+    query=gallery.Query(observation="q", photo="A", vectors=v),
+    rows={"b": gallery.GalleryRow(photo="B", tier="clear", vectors=v)},
+))
+if not isinstance(result, gallery.Ranking) or [(h.photo, h.score) for h in result.hits] != [("B", 1.0)]:
+    raise SystemExit("Unexpected ranking")
+print("Synthetic CUDA ranking passed")
+```
+
+Only `rank` is available after a successful probe. A failed probe leaves
+operations empty. Every eligible FP32 branch dot must be finite and within
+`2**-20` absolute error of the CPU reference before weighting, including
+zero-weight branches. This allows eight FP32 steps at unit magnitude.
+Across 93,060 synthetic pairs per seed, maximum absolute errors were
+1.51133e-7 for calibration and 1.5584e-7 for validation. A mismatch fails
+the call. The hybrid search uses the exact CPU reference for all scores,
+cutoffs and ties, with no silent fallback or speed claim.
+
 ## Distribution and rights
 
 The lock targets Windows AMD64 CPython with a 3.15.3 floor. The base has
@@ -152,9 +201,9 @@ and SciPy 1.18.1 (see `.dist-info/LICENSE.txt` and component notices under
 `scipy/`). Preserve those distributions' own notices.
 
 There are no trained assets or model digests. The extra supplies no
-configured detector or encoder. GPU detection, recognition and exact
-search remain separately unqualified. Before enabling them, establish a
-compatible Windows runtime and wheels, review NVIDIA terms and exact model
-rights, verify approved asset digests and measure each operation's device
-placement and numerical behavior. These synthetic checks establish no
-recognition accuracy, production thresholds or host integration.
+configured detector or encoder. Keep the optional runtime's third-party
+notices with its distributions. Before activation, verify GPU placement
+and numerical behavior separately for detection, recognition and exact
+search on the target runtime. Model use also requires approved rights
+and verified asset digests. The synthetic checks establish no recognition
+accuracy, production thresholds or host integration.

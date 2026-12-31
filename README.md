@@ -1,8 +1,9 @@
 # GPU-accelerated face detection and identity grouping
 
 This development build provides a local CPU reference for ranking supplied
-face vectors and proposing groups. Detection, recognition and GPU search
-are disabled. It includes no trained weights or calibrated matching policy.
+face vectors and proposing groups. An optional CUDA provider checks ranking
+products against the CPU reference. Detection and recognition remain
+disabled. The wheel includes no trained weights or calibrated matching policy.
 
 ## Run the synthetic checks
 
@@ -28,5 +29,30 @@ from importlib.resources import files
 
 print(files("gpu_accelerated_face_detection").joinpath("face-compute-1.md").read_text(encoding="utf-8"))
 ```
+
+## Optional CUDA ranking trial
+
+Before acquisition, review the NVIDIA terms for CUDA Toolkit 13.2.2,
+cuDNN 9.28.1.4 and cuSPARSELt 0.8.1.post1, and retain all dependency
+notices. Stage the 25 matching wheels in `.\wheelhouse` separately. Use the
+[PyTorch cu132 index](https://download.pytorch.org/whl/cu132/torch/) for
+`torch==2.16.0+cu132` and PyPI for the other 24. The exact versions and
+SHA-256 hashes ship in `cuda-win-amd64-cp315.txt` inside the package.
+
+Outside the checkout, use an installed Windows x64 CPython 3.15.3 and a
+new, separate environment. Stop on any failed command. No activation or
+persistent environment changes are needed.
+
+```powershell
+uv venv --offline --no-python-downloads --python 3.15.3 .cuda-trial
+$python = '.\.cuda-trial\Scripts\python.exe'
+uv pip install --offline --python $python --no-deps .\gpu_accelerated_face_detection-0.1.0.dev0-py3-none-any.whl
+$lock = & $python -I -B -c "from importlib.resources import files; print(files('gpu_accelerated_face_detection').joinpath('cuda-win-amd64-cp315.txt'))"
+uv pip install --offline --python $python --no-index --find-links .\wheelhouse --only-binary :all: --require-hashes -r $lock
+uv pip check --offline --python $python
+```
+
+Run the [synthetic ranking smoke check](src/gpu_accelerated_face_detection/face-compute-1.md#optional-cuda-ranking)
+in a disposable worker. This trial leaves the default session inactive.
 
 Licensed under [AGPL-3.0-only](LICENSE).

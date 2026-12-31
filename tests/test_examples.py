@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from dataclasses import replace
+from hashlib import sha256
 from importlib.resources import files
 
 import pytest
@@ -18,6 +19,14 @@ def test_typed_contract_and_examples_are_package_resources():
     assert spec.is_file()
     assert package.open_session().describe().contract in spec.read_text(encoding="utf-8")
     assert root.joinpath("examples.py").is_file()
+
+
+def test_optional_cuda_lock_matches_verified_wheel_set():
+    """Keep the offline install input byte-identical to the validated deployment lock."""
+    lock = files(package).joinpath("cuda-win-amd64-cp315.txt")
+    assert sha256(lock.read_bytes()).hexdigest() == (
+        "f41128c0e522f6fe68aa977e583656c715cbf5d5c9f6bd6ba61f3cb1201ca88d"
+    )
 
 
 def test_examples_work_with_assertions_disabled():
