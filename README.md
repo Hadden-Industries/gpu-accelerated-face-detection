@@ -14,26 +14,28 @@ memoryview stable until return. Omit `small_edge` to use only the configured
 passes. No model is located or activated by this helper.
 
 `FrameReview.observations` keeps every original row, including its vectors
-and missing evidence. Use `visible` for the suggested display. To audit or
-undo a suggestion, look up each hidden key in `observations`. Its `suppressed`
-entry identifies the visible original, `sources` records the underlying
-passes for each row and `reasons` now distinguishes two outcomes.
+and missing evidence. Use `visible` for the suggested display. Each hidden
+key in `suppressed` maps directly to its visible representative. Look up
+the original passes in `sources`.
 
-- `cross-view-containment-automatic` means no extra crop was needed.
-  Complete enclosure qualifies unless there is contrary evidence.
-  Otherwise at least 90% of the smaller box must overlap, with compatible
-  geometry and a larger box at most four times its area.
-- `cross-view-containment-confirmed` means at least one pair covered
-  70% to under 90%. These pairs also need mutual centre containment.
-  One fresh, aligned detection must corroborate the entire group and
-  closely match a usable original's landmarks.
+All published boxes participate, including rows from the same pass.
+In descending detector score order, each unclaimed row takes only
+unclaimed boxes overlapping it by **more than 70% of the smaller area**
+in upright frame coordinates. Exactly 70% stays separate. There is no
+extra crop or landmark check. A claimed neighbour cannot extend the group.
 
-Every pair must agree. Shared passes, conflicting landmarks and competing
-faces can veto the whole suggestion. Below 70% the pair stays separate.
-The highest-scoring eligible original with a vector represents the group,
-with ties going to the earliest original. Keys are local to one run.
-These experimental suggestions never change session results or stored
-identities. Cancellation and errors raise without a partial result.
+After membership is fixed, the highest-scoring original with a vector
+represents the group. If none has a vector, the leader remains visible.
+Both choices break ties by larger numeric row index. The reason
+`greedy-overlap-over-70-percent-of-smaller-box` refers to the leader.
+Two members may overlap each other less than they overlap that leader.
+
+Use `revised = result.keep_separate("0", "2")` with two distinct original
+keys from this frame to reveal their entire shared group. Other groups
+and earlier separations stay unchanged. Keep using the returned view.
+These experimental suggestions can hide distinct faces. They never
+change session results or stored identities. Cancellation and errors
+raise without a partial result.
 
 ### Quality cautions
 

@@ -5,12 +5,12 @@ from collections.abc import Mapping
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from math import ceil, floor
+from itertools import zip_longest
 from sys import maxsize
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
-from ._detection import Detection, _merge, association_groups
+from ._detection import _merge, association_groups
 from ._profile import _finite
 from ._session import _observations, _pixels, _release_tracebacks, _resource_kind, _validate_measurements
 from .analysis import AnalyzeRequest, Observation, QualityCues
@@ -25,7 +25,8 @@ class FrameReview:
     """Keep every original result and its raw pass IDs, even when hidden.
 
     Suppressed keys map directly to visible representatives in this frame.
-    Reasons distinguish automatic containment from fresh context confirmation.
+    Reasons describe overlap with the original group leader, which may
+    differ from the visible representative when that leader has no vector.
     No decision describes identity or transfers to another analysis.
     """
 
@@ -34,6 +35,28 @@ class FrameReview:
     visible: Mapping[str, Observation]
     suppressed: Mapping[str, str]
     reasons: Mapping[str, str]
+
+    def keep_separate(self, first: str, second: str) -> "FrameReview":
+        """Reveal a shared group in full, preserving all other display decisions.
+
+        Raise ValueError unless given two distinct original keys from this frame.
+        """
+        if (type(first) is not str or type(second) is not str or first == second
+                or first not in self.observations or second not in self.observations):
+            raise ValueError
+        representative = self.suppressed.get(first, first)
+        if representative != self.suppressed.get(second, second):
+            return replace(self)
+        remaining = {key: value for key, value in self.suppressed.items() if value != representative}
+        return _display(self.observations, self.sources, remaining)
+
+
+def _display(original, sources, suppressed):
+    """Build read-only views from direct links, keeping original order and evidence."""
+    visible = {key: face for key, face in original.items() if key not in suppressed}
+    reasons = dict.fromkeys(suppressed, "greedy-overlap-over-70-percent-of-smaller-box")
+    return FrameReview(original, sources, MappingProxyType(visible),
+                       MappingProxyType(suppressed), MappingProxyType(reasons))
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,166 +168,78 @@ def _passes(reference, image, small_edge):
             yield replace(face, source=extra)
 
 
-def _review_detection(face, source: int) -> Detection:
-    """Lift published coordinates before any review arithmetic, even midpoint sums."""
-    left, top, right, bottom = map(Fraction, face.box)
-    points = None if face.landmarks is None else tuple(
-        (Fraction(x), Fraction(y)) for x, y in face.landmarks
-    )
-    return Detection((left, top, right, bottom), points, face.score, source)
-
-
-def _centre(box) -> tuple[Fraction, Fraction]:
-    l, t, r, b = box
-    return (l+r)/2, (t+b)/2
-
-
-def _covers(box, point: tuple[Fraction, Fraction]) -> bool:
-    l, t, r, b = box
-    x, y = point
-    return l <= x < r and t <= y < b
-
-
 def _short_side(face):
     left, top, right, bottom = face.box
     return min(right-left, bottom-top)
 
 
-def _distances(first: Detection, second: Detection):
-    return sorted((px-qx)**2+(py-qy)**2
-                  for (px, py), (qx, qy) in zip(first.landmarks, second.landmarks))
+def _over_threshold(first, second):
+    """Compare exact published edges, including any residue lost by float subtraction."""
+    l, t, r, b = first
+    x, y, u, v = second
+    width, height = min(r, u)-max(l, x), min(b, v)-max(t, y)
+    return width > 0 and height > 0 and 10*width*height > 7*min((r-l)*(b-t), (u-x)*(v-y))
 
 
-def _consistent(first: Detection, second: Detection):
-    """Allow localized drift but veto displaced faces or incompatible eye lines."""
-    side = max(_short_side(first), _short_side(second))
-    if first.landmarks is None or second.landmarks is None:
-        dx, dy = (p-q for p, q in zip(_centre(first.box), _centre(second.box)))
-        return first.landmarks != second.landmarks and 16*(dx*dx+dy*dy) <= side*side
-    distances = _distances(first, second)
-    if 16*distances[2] > side*side or 4*distances[-1] > side*side:
-        return False
-    (x, y), (u, v) = first.landmarks[:2]
-    (a, b), (c, d) = second.landmarks[:2]
-    # Midpoints within a quarter side, and eye axes within 45 degrees.
-    dx, dy = x+u-a-c, y+v-b-d
-    dot = (u-x)*(c-a)+(v-y)*(d-b)
-    cross = (u-x)*(d-b)-(v-y)*(c-a)
-    return 4*(dx*dx+dy*dy) <= side*side and dot > 0 and abs(cross) <= dot
-
-
-def _relation(first: Detection, second: Detection):
-    """Classify coverage of the smaller published half-open box."""
-    l, t, r, b = first.box
-    x, y, u, v = second.box
-    if (l <= x and t <= y and r >= u and b >= v) or (x <= l and y <= t and u >= r and v >= b):
-        # Missing points alone cannot contradict complete enclosure.
-        if first.landmarks is None or second.landmarks is None or _consistent(first, second):
-            return "automatic"
-        return "competitor"
-
-    area = max(0, min(r, u)-max(l, x))*max(0, min(b, v)-max(t, y))
-    small, large = sorted(((r-l)*(b-t), (u-x)*(v-y)))
-    mutual = _covers(first.box, _centre(second.box)) and _covers(second.box, _centre(first.box))
-    if not mutual and 2*area < small:
-        return "incidental"
-    if 10*area >= 7*small and large <= 4*small and _consistent(first, second):
-        if 10*area >= 9*small:
-            return "automatic"
-        if mutual:
-            return "contextual"
-    return "competitor"
-
-
-def _isolated_groups(original, sources, check):
-    """Require every competing neighbour to agree with every member.
-
-    Give the sweep unique row IDs so it also finds same-pass competitors.
-    Count agreeing edges instead of materializing a dense adjacency matrix.
-    """
-    # Fused anchors can conceal other passes. Only a single real source rules out every pair.
-    if not sources or all(ids == sources["0"] and len(ids) == 1 for ids in sources.values()):
-        return
-
-    from networkx.utils import UnionFind
-    from ._association import _overlapping_pairs
-
-    indexed = []
-    for i, face in enumerate(original.values()):
+def _candidates(index, box, horizontal, vertical, check):
+    """Use the shorter axis query so disjoint strips in either direction stay cheap."""
+    left, top, right, bottom = box
+    xs = horizontal.overlapping(left, right, index)
+    ys = vertical.overlapping(top, bottom, index)
+    by_x, by_y = [], []
+    for x, y in zip_longest(xs, ys):
         check()
-        indexed.append(_review_detection(face, i))
-    regions = {i: face.box for i, face in enumerate(indexed)}
-    parts = UnionFind()
-    degree = [0]*len(indexed)
-    contextual = set()
-    for i, j in _overlapping_pairs(indexed, regions, check, required=regions):
-        relation = _relation(indexed[i], indexed[j])
-        if relation == "incidental":
-            continue
-        parts.union(i, j)
-        if relation in ("automatic", "contextual") and sources[str(i)].isdisjoint(sources[str(j)]):
-            degree[i] += 1
-            degree[j] += 1
-            if relation == "contextual":
-                contextual.add(i)  # One endpoint marks the whole connected component.
-    for part in parts.to_sets():
+        if x is None:
+            return by_x
+        if y is None:
+            return by_y
+        by_x.append(x)
+        by_y.append(y)
+    return by_x
+
+
+def _suppressed(original, check):
+    """Claim unassigned originals once, before selecting each usable representative."""
+    if len(original) < 2:
+        return {}
+    from ._association import _ActiveIntervals
+
+    boxes = {}
+    for key, face in original.items():
         check()
-        if all(degree[i] == len(part)-1 for i in part):
-            yield {str(i): indexed[i] for i in sorted(part)}, not contextual.isdisjoint(part)
+        boxes[int(key)] = tuple(map(Fraction, face.box))
+    # Index both axes by row, independent of the original pass or tile.
+    vertical = _ActiveIntervals(boxes)
+    horizontal = _ActiveIntervals({i: (t, l, b, r) for i, (l, t, r, b) in boxes.items()})
+    for i, (_, _, right, bottom) in boxes.items():
+        check()
+        horizontal.update(i, (right, i))
+        vertical.update(i, (bottom, i))
 
+    def priority(i):
+        return original[str(i)].score, i
 
-def _confirmed(reference, image, group, exact, small_edge):
-    """Select an existing, closely corroborated anchor. Never embed the confirmation."""
-    from ._reference import _publish_geometry
-
-    left, top, right, bottom = (op(values) for op, values in zip(
-        (min, min, max, max), zip(*(face.box for face in group.values()))))
-    # Keep the existing crop window. Only eligibility uses exact geometry.
-    union = tuple(map(Fraction, (left, top, right, bottom)))
-    centres = [_centre(face.box) for face in exact.values()]
-    pad = max(right-left, bottom-top)/2
-    x, y = max(0, floor(left-pad)), max(0, floor(top-pad))
-    crop = image[y:ceil(bottom+pad), x:ceil(right+pad)]
-    # Native tiles always have a 1280-pixel long edge. Only global passes
-    # can repeat this window, and only if clipping restored the whole frame.
-    # For that same rectangle the effective long edge fixes both rounded axes.
-    edge = 480
-    if crop.shape == image.shape:
-        longest = max(image.shape[:2])
-        if any(min(longest, prior) == min(longest, edge)
-               for prior in (reference.settings.long_edge, small_edge) if prior is not None):
-            return None
-    hit = None
-    in_union = 0
-    for local in reference._pass(crop, 0, 0, 0, long_edge=edge):
-        l, t, r, b = local.box
-        box = (l+x, t+y, r+x, b+y)
-        if not (_covers(union, _centre(box))
-                or any(_covers(box, point) for point in centres)):
+    claimed = set()
+    suppressed = {}
+    for leader in sorted(boxes, key=priority, reverse=True):
+        check()
+        if leader in claimed:
             continue
-        # Consume all rows even after a veto so malformed output still fails.
-        in_union += 1
-        if in_union > 1 or _publish_geometry(local.box, local.landmarks)[1] is None:
-            continue
-        # Translate exact coordinates only after checking crop-local eligibility.
-        points = tuple((u+x, v+y) for u, v in local.landmarks)
-        box, points = _publish_geometry(box, points)
-        if points is not None:
-            hit = replace(local, box=box, landmarks=points)
-    if in_union != 1 or hit is None:
-        return None
-    candidate = _review_detection(hit, hit.source)
-    if not all(_covers(candidate.box, point) for point in centres):
-        return None
-    if not all(_consistent(candidate, face) for face in exact.values()):
-        return None
-    anchors = [key for key, face in exact.items() if group[key].vectors
-               and 25*_distances(candidate, face)[-1] <= min(_short_side(candidate), _short_side(face))**2]
-    if not anchors:
-        return None
-    if reference._crop(image, hit.box, hit.landmarks, hit.score) is None:
-        return None
-    return max(anchors, key=lambda key: group[key].score)
+        group = [leader]
+        for peer in _candidates(leader, boxes[leader], horizontal, vertical, check):
+            check()
+            if _over_threshold(boxes[leader], boxes[peer]):
+                group.append(peer)
+        usable = (i for i in group if original[str(i)].vectors)
+        representative = max(usable, key=priority, default=leader)
+        for i in group:
+            check()
+            claimed.add(i)
+            horizontal.update(i)
+            vertical.update(i)
+            if i != representative:
+                suppressed[str(i)] = str(representative)
+    return suppressed
 
 
 def inspect_frame(
@@ -366,26 +301,6 @@ def _inspect(
     rows = tuple((str(i), reference._observe(image, face)) for i, face in enumerate(faces))
     dimensions = {reference.space.id: reference.space.dimension}
     original = _observations(rows, (), width, height, dimensions, reference.check)
-    suppressed = {}
-    reasons = {}
-    for exact, contextual in _isolated_groups(original, sources, reference.check):
-        group = {key: original[key] for key in exact}
-        anchors = [key for key, face in group.items() if face.vectors]
-        if not anchors:
-            continue
-        if contextual:
-            best = _confirmed(reference, image, group, exact, small_edge)
-            reason = "cross-view-containment-confirmed"
-        else:
-            # Sorted original indices break score ties in both paths.
-            best = max(anchors, key=lambda key: group[key].score)
-            reason = "cross-view-containment-automatic"
-        if best is not None:
-            for key in group:
-                if key != best:
-                    suppressed[key] = best
-                    reasons[key] = reason
-    visible = {key: face for key, face in original.items() if key not in suppressed}
+    result = _display(original, MappingProxyType(sources), _suppressed(original, reference.check))
     reference.check()
-    return FrameReview(original, MappingProxyType(sources), MappingProxyType(visible),
-                       MappingProxyType(suppressed), MappingProxyType(reasons))
+    return result
