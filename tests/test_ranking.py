@@ -665,6 +665,61 @@ def test_probe_in_caller_handler_keeps_only_caller_owned_history(use_session):
         assert error.__context__ is None
 
 
+@pytest.mark.parametrize("use_session", [False, True])
+@pytest.mark.parametrize("mode, kind, status", [
+    ("raise", CancelledError, "cancelled"),
+    ("cause", MemoryError, "resource-limit"),
+    ("replace", RuntimeError, "failed"),
+    ("truth", AsyncCancelledError, "cancelled"),
+    ("handled", ValueError, "cancelled"),
+])
+def test_probe_reraising_active_error_preserves_caller_context(use_session, mode, kind, status):
+    error = kind()
+    original = OSError()
+    cause = LookupError()
+    replacement = KeyError()
+
+    class Answer:
+        def __bool__(self):
+            raise error
+
+    def probe():
+        if mode == "truth":
+            return Answer()
+        if mode == "cause":
+            raise error from cause
+        try:
+            raise error
+        except kind:
+            if mode == "handled":
+                return True
+            if mode == "replace":
+                error.__context__ = replacement
+            raise
+
+    try:
+        try:
+            raise original
+        except OSError:
+            raise error
+    except kind:
+        assert error.__context__ is original
+        prior = error.__traceback__
+        if use_session:
+            assert session(cancelled=probe).rank(request()).status == status
+            if mode != "handled":
+                assert error.__traceback__ is prior
+        else:
+            try:
+                answer = bool(probe())
+            except kind as repeated:
+                assert repeated is error and mode != "handled"
+            else:
+                assert answer and mode == "handled"
+        assert error.__context__ is (replacement if mode == "replace" else original)
+        assert error.__cause__ is (cause if mode == "cause" else None)
+
+
 def test_future_preserves_previous_evaluation_failure():
     from gpu_accelerated_face_detection import evaluation as ev
 

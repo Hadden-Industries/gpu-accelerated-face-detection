@@ -352,22 +352,30 @@ def _release_tracebacks(error: BaseException, marker: _Boundary | None = None) -
 
 def _invoke(callback, *args, probe=False):
     """Keep supplier exceptions out of resumable computation and caller handlers."""
-    if sys.exception() is None:
+    active = sys.exception()
+    if active is None:
         return _call_supplier(callback, args, probe, None)
+    previous = BaseException.__context__.__get__(active)
     # Python otherwise attaches the caller's active exception (including its
     # entire stack) to an error held indefinitely by a session callback.
     try:
         raise _Boundary
     except _Boundary as marker:
         marker.__traceback__ = marker.__context__ = None
-        return _call_supplier(callback, args, probe, marker)
+        return _call_supplier(callback, args, probe, marker, active, previous)
 
 
-def _call_supplier(callback, args, probe, marker):
+def _call_supplier(callback, args, probe, marker, active=None, previous=None):
     """Translate while the exact supplier invocation is still on the stack."""
     try:
-        result = callback(*args)
-        return bool(result) if probe else result
+        try:
+            result = callback(*args)
+            return bool(result) if probe else result
+        finally:
+            # Python normally skips self-chaining on a re-raise. Undo only
+            # our marker's substitution, even if the supplier caught the error.
+            if active is not None and BaseException.__context__.__get__(active) is marker:
+                BaseException.__context__.__set__(active, previous)
     except (Exception, AsyncCancelledError) as error:
         _release_tracebacks(error, marker)
         resource = _resource_kind(error)
