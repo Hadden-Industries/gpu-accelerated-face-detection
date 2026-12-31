@@ -82,9 +82,10 @@ class Query:
     Include the maximum over eligible indexed observations per original, even below
     cutoff. Name the winner (ties by face ID) or supply individual scores when
     indexed identities differ, labelled and unmatched observations compete,
-    or the original is partially restricted. Otherwise a single compact maximum
-    suffices. A compact score may accompany its named winner. Excluded originals
-    may be omitted. All submitted scores for the same observation must agree.
+    or exclusions remove some but not all indexed observations. Otherwise a
+    compact maximum suffices. It may accompany its named winner. Excluded originals
+    may be omitted. Optional maxima still describe surviving indexed observations,
+    or the full original if none survive. Scores for the same observation must agree.
     """
 
     face: str
@@ -313,19 +314,17 @@ def _probe_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]], decisions: 
         require(unknown == (face.person not in people))
         excluded = unique(probe.excluded)
         require(excluded <= truth.keys())
-        restricted = {truth[key][0].id for key in excluded}
-        require(restricted <= gallery)
+        require(all(truth[key][0].id in gallery for key in excluded))
         excluded.update(decisions.blocked(probe.face))
-        restricted.update(truth[key][0].id for key in excluded)
         other = {p.id for p in candidates.values() if p.event != photo.event and p.family != photo.family}
         relevant = {key for key in other if any(
             f.person == face.person and f.id not in excluded for f in candidates[key].faces
         )}
         require(bool(relevant) == (probe.kind == "known"))
-        yield probe, excluded, restricted, other, relevant
+        yield probe, excluded, other, relevant
 
 
-def _winners(hits, indexed, other, restricted, excluded, people):
+def _winners(hits, indexed, other, excluded, people):
     """Validate before filtering. Reduce each eligible original without favouring truth."""
     scores = defaultdict(dict)
     for hit in rows(hits, Hit):
@@ -341,8 +340,9 @@ def _winners(hits, indexed, other, restricted, excluded, people):
         survivors = faces - excluded
         eligible = photo in other and bool(survivors)
         compact = values.pop(None, None)
-        # Optional evidence for a fully ignored original still has to agree.
-        candidates = survivors if eligible else faces
+        # Event and family filters affect page eligibility only. When every
+        # observation is excluded, check optional evidence against the full photo.
+        candidates = survivors or faces
         scored = candidates & values.keys()
         if scored:
             winner = min(scored, key=lambda f: (-values[f], f))
@@ -352,9 +352,14 @@ def _winners(hits, indexed, other, restricted, excluded, people):
                     winners[photo] = (highest, people.get(winner))
                 continue
             require(compact > highest and scored != candidates)
+        if compact is None:
+            require(not eligible)
+            continue
+        # A supplied maximum without a matching named winner must be unambiguous
+        # even when the probe's event or family keeps it off the page.
+        identities = {people.get(f) for f in candidates}
+        require(candidates == faces and len(identities) == 1)
         if eligible:
-            identities = {people.get(f) for f in faces}
-            require(compact is not None and photo not in restricted and len(identities) == 1)
             winners[photo] = (compact, identities.pop())
     return winners
 
@@ -426,13 +431,13 @@ def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
     require(unique(tuple(q.face for q in rows(run.queries, Query))) == probes)
     queries = {q.face: q.hits for q in run.queries}
     pages = []
-    for probe, excluded, restricted, other, relevant in _probe_truth(scope, truth, decisions):
+    for probe, excluded, other, relevant in _probe_truth(scope, truth, decisions):
         photo, face = truth[probe.face]
         hits = queries[probe.face]
         winners = {}
         if hits is not None:
             require(probe.face in observed)
-            winners = _winners(hits, indexed, other, restricted, excluded, people)
+            winners = _winners(hits, indexed, other, excluded, people)
         available = hits is not None and (probe.kind == "unknown" or face.person in active)
         # Match the gallery tie rule after collapsing repeated depictions.
         passing = (key for key, (score, _) in winners.items() if score >= cutoff)
@@ -471,6 +476,8 @@ class Support:
     only when at least one of those attempts succeeds.
     All probes count, including unscorable ones. Only incomplete queries fail.
     Enrollment blocks a completed query when its page remains unavailable.
+    Wrong counts search suggestions only. Placement counts partition eligible
+    targets by final group purity or abstention, excluding enrollment anchors.
     """
 
     key: str
@@ -490,6 +497,10 @@ class Support:
     enrollment_blocked: int
     wrong: int
     score: Fraction | None
+    placement_eligible: int
+    placement_correct: int
+    placement_abstentions: int
+    placement_contaminated: int
 
     @property
     def all_attempts(self) -> Coverage:
@@ -497,7 +508,11 @@ class Support:
         return Coverage(total - self.failed_queries, total)
 
 
+_Placement = Literal["correct", "abstained", "contaminated"]
+
+
 def _support_rows(scope: Scope, detection: DetectionReport, search: Search, processing: _Processing,
+                  placements: dict[str, _Placement],
                   by: Literal["event", "person"]) -> tuple[Support, ...]:
     """Count repeated depictions separately from canonical originals."""
     photos, faces, pages = defaultdict(set), defaultdict(list), defaultdict(list)
@@ -517,6 +532,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search, proc
     result = []
     for key, originals in photos.items():
         scores = [p.score for p in pages[key] if p.kind == "known"]
+        outcomes = Counter(placements[f] for f in faces[key] if f in placements)
         result.append(Support(
             key, len(originals), len(faces[key]),
             sum(f not in detection.primary.matched for f in faces[key]),
@@ -529,6 +545,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search, proc
             sum(not p.completed for p in pages[key]),
             sum(p.completed and not p.available for p in pages[key]),
             sum(p.wrong for p in pages[key]), mean(scores) if scores else None,
+            outcomes.total(), outcomes["correct"], outcomes["abstained"], outcomes["contaminated"],
         ))
     return tuple(result)
 
@@ -560,10 +577,10 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
                              attempts, unique(run.indexed_faces))
     search = _search(scope, run, number(point.suggestion), observed, truth, decisions,
                      detection, unmatched, processing, combined=combined)
-    groups = _groups(scope, run, observed, truth, decisions, combined=combined)
+    groups, placements = _groups(scope, run, observed, truth, decisions, combined=combined)
     return Report(detection, search, groups, Fraction(100 * run.reviews, len(scope.photos)), run.peak_bytes,
-                  _support_rows(scope, detection, search, processing, "event"),
-                  _support_rows(scope, detection, search, processing, "person"), scope.cohort)
+                  _support_rows(scope, detection, search, processing, placements, "event"),
+                  _support_rows(scope, detection, search, processing, placements, "person"), scope.cohort)
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,8 +620,9 @@ class Groups:
 
 
 def _groups(scope: Scope, run: Run, observed: frozenset[str],
-            truth: dict[str, tuple[Photo, Face]], decisions: _Decisions, *, combined: bool) -> Groups:
-    """Replay the complete connection log. Every unlinked eligible face abstained."""
+            truth: dict[str, tuple[Photo, Face]], decisions: _Decisions, *,
+            combined: bool) -> tuple[Groups, dict[str, _Placement]]:
+    """Replay once for action errors and final outcomes of all eligible targets."""
     from networkx.utils import UnionFind
 
     people = _group_truth(scope, truth)
@@ -650,13 +668,20 @@ def _groups(scope: Scope, run: Run, observed: frozenset[str],
     n = len(eligible)
     precision = sum(Fraction(c * c, sizes[g]) for (g, _), c in cells.items())
     recall = sum(Fraction(c * c, counts[p]) for (_, p), c in cells.items())
+    # A later weak link can contaminate every target placed earlier in the group.
+    placements: dict[str, _Placement] = {}
+    for key in eligible:
+        if key not in linked:
+            placements[key] = "abstained"
+        else:
+            placements[key] = "contaminated" if pure[partitions[key]] is None else "correct"
+    outcomes = Counter(placements.values())
     return Groups(
         tuple(Actions(k, totals[k], errors[k]) for k in kinds), n,
-        sum(pure[partitions[key]] is not None for key in eligible & linked),
-        len(eligible - linked), mixed,
+        outcomes["correct"], outcomes["abstained"], mixed,
         sum(parts > 1 for parts in fragments.values()), violations,
         precision / n if n else None, recall / n if n else None,
-    )
+    ), placements
 
 
 def _group_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]]):

@@ -168,6 +168,78 @@ def test_direct_separations_apply_before_search_without_placement_eligibility(pa
             frozen_pilot(replace(scope, separations=pairs))
 
 
+@pytest.mark.parametrize("reason", ["event", "family", "self", "fully_excluded"])
+def test_optional_photo_maximum_respects_observation_exclusions(reason):
+    scope, run = pilot()
+    probe = "R1" if reason == "self" else "A1"
+    excluded = ("R1", "reflection") if reason == "fully_excluded" else ("R1",)
+    if reason in ("event", "family"):
+        photos = tuple(replace(p, **{reason: probe}) if p.id == "R1" else p for p in scope.photos)
+        scope = replace(scope, photos=photos)
+    scope = replace(scope, probes=(ev.Probe(probe, "known", excluded),))
+    rest = tuple(h for h in run.queries[0].hits if h.photo != "R1")
+
+    def search(*hits):
+        trial = replace(run, queries=(ev.Query(probe, rest + hits),))
+        return ev.score(scope, trial, POINT).search
+
+    omitted = search()
+    assert "R1" not in omitted.pages[0].suggestions
+    named = (ev.Hit("R1", .95, "R1"), ev.Hit("R1", .81, "reflection"))
+    valid, invalid = (.95, .81) if reason == "fully_excluded" else (.81, .95)
+    assert search(*named, ev.Hit("R1", valid)) == omitted
+    with pytest.raises(ValueError):
+        search(ev.Hit("R1", invalid), *named)
+
+
+@pytest.mark.parametrize("excluded", [(), ("reflection",), ("guest",)])
+def test_ignored_ambiguous_maximum_still_needs_a_named_winner(excluded):
+    scope, run = pilot()
+    photo = next(p for p in scope.photos if p.id == "R1")
+    faces = (*photo.faces, ev.Face("guest", box(90), "b"))
+    photos = tuple(replace(p, faces=faces, event="U") if p == photo else p for p in scope.photos)
+    scope = replace(scope, photos=photos, gallery=("R1",), probes=(ev.Probe("U", "unknown", excluded),))
+
+    def search(*hits):
+        trial = replace(run, indexed_faces=("R1", "reflection", "guest"), queries=(ev.Query("U", hits),))
+        return ev.score(scope, trial, POINT).search
+
+    omitted = search()
+    compact = ev.Hit("R1", .9)
+    winner = replace(compact, face="reflection" if excluded == ("guest",) else "guest")
+    lower = ev.Hit("R1", .8, "R1")
+    assert search(winner, compact, lower) == omitted
+    for hits in ((compact,), (lower, compact)):
+        with pytest.raises(ValueError):
+            search(*hits)
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_restriction_requires_named_winner_only_when_indexed_evidence_removed(confirmed):
+    scope, run = pilot()
+    probe = ev.Probe("U", "unknown", () if confirmed else ("reflection",))
+    scope = replace(scope, probes=(probe,), gallery=("R1",))
+    if confirmed:
+        scope = replace(scope, enrollment=("EA", "reflection"), separations=(("U", "EA"),))
+    compact = ev.Hit("R1", .8)
+    base = replace(run, enrolled=("EA",), indexed_faces=("R1",), queries=(ev.Query("U", (compact,)),))
+    search = ev.score(scope, base, POINT).search
+    assert search.gallery_faces == ev.Coverage(1, 2)
+    assert search.pages[0].suggestions == ("R1",)
+    frozen = frozen_pilot(scope)
+    dual = replace(base, profile="dual", indexed_faces=("R1", "reflection"))
+    winner = replace(compact, face="R1")
+    blocked = replace(compact, face="reflection")
+    for hits in ((compact,), (blocked, compact), (winner, replace(compact, score=.9), blocked)):
+        with pytest.raises(ValueError):
+            frozen.compare(base, replace(dual, queries=(ev.Query("U", hits),)))
+    for hits in ((winner,), (blocked, compact, winner), (winner, replace(blocked, score=.99), compact)):
+        result = frozen.compare(base, replace(dual, queries=(ev.Query("U", hits),)))
+        assert result.reference.search == search
+        assert result.candidate.search.pages == search.pages
+        assert result.candidate.search.gallery_faces == ev.Coverage(2, 2)
+
+
 def test_partial_separation_requires_identified_survivor():
     scope, run = pilot()
     scope = replace(scope, separations=(("U", "reflection"),))
@@ -325,6 +397,49 @@ def test_confirmed_examples_share_search_separations_even_after_enrollment_failu
     control = replace(scope, enrollment=("R2",))
     result = frozen_pilot(control).compare(replace(base, enrolled=("R2",)), replace(dual, enrolled=("R2",)))
     assert result.retrieval_gain
+
+
+def test_group_support_distinguishes_targets_of_equally_wrong_actions():
+    scope, run = pilot()
+    scope = replace(scope, eligible=("A1", "W1"))
+
+    def report(target, anchor):
+        return ev.score(scope, replace(run, links=(ev.Link("assignment", target, anchor),)), POINT)
+
+    first, second = report("A1", "EB"), report("W1", "EC")
+    assert first.groups == second.groups and first.groups.wrong == 1
+    assert first.search == second.search
+    for by, a, w in (("by_event", "A1", "W1"), ("by_person", "a", "w")):
+        left, right = getattr(first, by), getattr(second, by)
+        assert left != right
+        assert [row.key for row in left if row.placement_contaminated] == [a]
+        assert [row.key for row in right if row.placement_contaminated] == [w]
+        assert [row.key for row in left if row.placement_abstentions] == [w]
+        assert [row.key for row in right if row.placement_abstentions] == [a]
+        assert [row.wrong for row in left] == [row.wrong for row in right]
+
+
+def test_final_group_purity_reaches_all_placed_targets_but_never_anchors():
+    scope, run = pilot()
+    scope = replace(scope, eligible=("A1", "R1", "W1", "W2", "B"))
+    links = (ev.Link("assignment", "A1", "EA"), ev.Link("weak", "R1", "EA"),
+             ev.Link("assignment", "B", "EB"))
+    base = replace(run, links=links)
+    dual = replace(run, profile="dual", links=(*links, ev.Link("weak", "W1", "EA")))
+    result = frozen_pilot(scope).compare(base, dual)
+
+    def counts(rows):
+        return {r.key: (r.placement_eligible, r.placement_correct, r.placement_abstentions,
+                        r.placement_contaminated) for r in rows if r.placement_eligible}
+
+    clean, dirty = result.reference, result.candidate
+    assert counts(clean.by_person) == {"a": (2, 2, 0, 0), "b": (1, 1, 0, 0), "w": (2, 0, 2, 0)}
+    assert counts(dirty.by_person) == {"a": (2, 0, 0, 2), "b": (1, 1, 0, 0), "w": (2, 0, 1, 1)}
+    assert counts(dirty.by_event) == {
+        "A1": (1, 0, 0, 1), "R1": (1, 0, 0, 1), "W1": (1, 0, 0, 1),
+        "B": (1, 1, 0, 0), "W2": (1, 0, 1, 0),
+    }
+    assert (dirty.groups.wrong, dirty.groups.correct, dirty.groups.abstentions) == (1, 1, 1)
 
 
 def test_contamination_across_confirmed_anchors_counts_only_original_decisions_and_actions():
