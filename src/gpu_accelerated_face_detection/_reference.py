@@ -165,19 +165,8 @@ _MIN_SUM_NORM = 4 * math.ulp(1.)
 _COSINE_SQUARED_LIMIT = (1 - Fraction(_MIN_SUM_NORM)**2 / 2)**2
 
 
-def _unit(values: np.ndarray) -> np.ndarray:
-    """Give exactly proportional finite nonzero rows identical magnitudes before hypot."""
-    scaled = values / np.abs(values).max()
-    return scaled / math.hypot(*scaled)
-
-
 def _flip_direction(original: np.ndarray, flipped: np.ndarray) -> np.ndarray | None:
-    """Normalize the unit sum without amplifying binary64 noise near cancellation."""
-    combined = _unit(original) + _unit(flipped)
-    norm = math.hypot(*combined)
-    if norm > math.sqrt(math.ulp(1.)):
-        return combined / norm
-
+    """Normalize the unit sum, preserving cancellation in each coordinate."""
     # Every FP32 value is an integer multiple of 2**-149. On this grid,
     # compare 2 + 2*cos(angle) to the squared cutoff without rounding.
     x = [int(math.ldexp(v, 149)) for v in original]
@@ -189,13 +178,23 @@ def _flip_direction(original: np.ndarray, flipped: np.ndarray) -> np.ndarray | N
     if c < 0 and c*c * limit.denominator >= a*b * limit.numerator:
         return None
 
+    # Even a large sum can have nearly opposite terms in one coordinate.
     # Multiply the unit sum by both lengths before rounding to binary64.
     # Each length is at least one, so 256 fractional bits bound relative
     # root error by 2**-256. Even after division by a sum just above 2**-50,
     # the root errors contribute less than the smallest FP32 subnormal.
     length_x = math.isqrt(a << 512)
     length_y = math.isqrt(b << 512)
-    direction = np.array([u * length_y + v * length_x for u, v in zip(x, y)], np.float64)
+    direction = np.empty(len(x), np.float64)
+    for i, (u, v) in enumerate(zip(x, y)):
+        if u == v == 0:
+            # The integer grid discards the sign of a pair of negative zeros.
+            direction[i] = original[i] + flipped[i]
+        elif u*v < 0 and u*u*b == v*v*a:
+            # Exact cancellation must give +0 even if the roots round differently.
+            direction[i] = 0.
+        else:
+            direction[i] = u * length_y + v * length_x
     return direction / math.hypot(*direction)
 
 

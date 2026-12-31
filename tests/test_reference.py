@@ -902,6 +902,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
 
 
 @pytest.mark.parametrize("code,status,reason", [
+    (4, "resource-limit", "analysis-parent-resource"),
     (635, "resource-limit", "analysis-memory"),
     (1816, "resource-limit", "analysis-parent-resource"),
     (1455, "resource-limit", "analysis-memory"),
@@ -1132,6 +1133,10 @@ def test_invalid_worker_reply_is_atomic(monkeypatch, reply, status, reason):
 
 @pytest.mark.parametrize("error,status,reason", [
     (OSError(errno.ENOMEM, "private"), "resource-limit", "analysis-memory"),
+    (OSError(errno.EMFILE, "private"), "resource-limit", "analysis-launch-resource"),
+    (OSError(errno.ENFILE, "private"), "resource-limit", "analysis-launch-resource"),
+    (OSError(0, "private", None, 4), "resource-limit", "analysis-launch-resource"),
+    (OSError(errno.EINTR, "private"), "failed", "analysis-failed"),
     *((OSError(0, "private", None, code), "resource-limit", "analysis-memory")
       for code in (8, 14, 635, 1451, 1452, 1453, 1454, 1455)),
     (OSError(0, "private", None, 1816), "resource-limit", "analysis-launch-resource"),
@@ -1147,11 +1152,13 @@ def test_assignment_launch_failure(monkeypatch, error, status, reason):
     monkeypatch.setattr(subprocess, "Popen", refuse)
     result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
                                  [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
-    assert (result.status, result.reason) == (status, reason)
-    assert not hasattr(result, "observations") and not encoder.aligned
+    assert (result.stage, result.status, result.reason) == ("analysis", status, reason)
+    assert "private" not in repr(result) and not hasattr(result, "observations") and not encoder.aligned
 
 
 @pytest.mark.parametrize("phase,code,status,reason", [
+    ("import", 4, "resource-limit", "analysis-worker-resource"),
+    ("partition", None, "resource-limit", "analysis-worker-resource"),
     ("import", 1455, "resource-limit", "analysis-memory"),
     ("partition", 14, "resource-limit", "analysis-memory"),
     ("import", 1450, "resource-limit", "analysis-worker-resource"),
@@ -1162,9 +1169,12 @@ def test_assignment_worker_os_error(monkeypatch, phase, code, status, reason):
     """Inject native errors inside the isolated worker without exhausting memory."""
     launch = subprocess.Popen
     script = f"""
-import runpy, sys
+import errno, runpy, sys
 def refuse(*args):
-    raise OSError(0, "private", None, {code})
+    code = {code!r}
+    if code is None:
+        raise OSError(errno.ENFILE, "private")
+    raise OSError(0, "private", None, code)
 if {phase!r} == "import":
     class FailImport:
         def find_spec(self, name, *args):
@@ -1188,6 +1198,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
 
 
 @pytest.mark.parametrize("phase,prior,code,exit_code,reason", [
+    ("write", None, 4, 0x20474652, "analysis-worker-resource"),
     ("write", None, None, 0x2047464D, "analysis-memory"),
     ("prefix", None, 1816, 0x20474652, "analysis-worker-resource"),
     ("flush", None, 635, 0x2047464D, "analysis-memory"),
@@ -1269,7 +1280,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     )),
     (0xC000009A, "resource-limit", "analysis-worker-resource"),
     (0xC0000044, "resource-limit", "analysis-worker-resource"),
-    *((code, "failed", "analysis-failed") for code in (8, 14, 120, 635, 1816, 0x20474650, 0xC0000005)),
+    *((code, "failed", "analysis-failed") for code in (4, 8, 14, 120, 635, 1816, 0x20474650, 0xC0000005)),
 ])
 def test_assignment_loader_exit(monkeypatch, code, status, reason):
     """A loader can terminate before Python can send any reply."""
@@ -2188,6 +2199,7 @@ def test_verified_reference_load_failure_disables_both_operations(code, status, 
 @pytest.mark.parametrize("stage", ["load", "analysis"])
 @pytest.mark.parametrize("code,status,suffix", [
     *((code, "resource-limit", "memory") for code in (8, 14, 635, 1451, 1452, 1453, 1454, 1455, None)),
+    (4, "resource-limit", "parent-resource"),
     (1816, "resource-limit", "parent-resource"),
     (1450, "resource-limit", "parent-resource"),
     (5, "failed", "failed"),
@@ -2202,7 +2214,9 @@ def test_parent_os_failure(stage, code, status, suffix):
             raise OSError(errno.ENOMEM, "private path")
         error = OSError(0, "private path", None, code)
         # A conflicting translation must never override the original Windows error.
-        error.errno = errno.ENOMEM if code in (1450, 1816, 5, 2) else errno.EINVAL
+        error.errno = errno.ENOMEM if code in (4, 1450, 1816, 5, 2) else errno.EINVAL
+        if stage == "analysis" and code in (5, 14):
+            error.errno = errno.EMFILE
         raise error
 
     class Interrupted(Encoder):
@@ -2281,6 +2295,26 @@ def assert_flip_pair(a, b, expected):
 def test_flip_accepts_minimum_subnormal_view():
     """A tiny but nonzero row has the same weight as a large row."""
     assert_flip_pair((2**-149, 0, 0), (0, 2.**127, 0), (math.sqrt(.5), math.sqrt(.5), 0))
+
+
+@pytest.mark.parametrize("scale", [1, 3])
+@pytest.mark.parametrize("k", [-4, -3, -2, 2, 3, 4])
+def test_flip_preserves_small_components(scale, k):
+    """Straddle the former binary64 shortcut at sum length 2**-26."""
+    d = k * 2**-27
+    # The leading terms |d|/4 and sign(d) are exact to FP32 here.
+    expected = (abs(d)/4, abs(d)/4, math.copysign(1., d))
+    assert_flip_pair((1, 1, 0), (-scale, -scale, scale*d), expected)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_flip_cancellation_in_one_coordinate(sign):
+    """A sum of length about sqrt(2) can still have a subnormal component."""
+    scale, d = 2.**127, 2**-73
+    # Only the first terms oppose. Normalizing leaves sign*d²/8, 1, d/2
+    # to FP32 precision, including the smallest nonzero FP32 magnitude.
+    assert_flip_pair((sign, 1, 0), (-sign*scale, scale, scale*d), (sign*2**-149, 1, d/2))
+    assert_flip_pair((sign, 1, -0.), (-3*sign, 3, -0.), (0, 1, -0.))
 
 
 @pytest.mark.parametrize("scale", [1, 3])
