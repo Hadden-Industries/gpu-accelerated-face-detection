@@ -216,6 +216,102 @@ def partition(result):
     return set(members)
 
 
+@pytest.mark.parametrize("middle, last, joined", [
+    (70, 100, False), (65, 95, False), (70, 110, False), (60, 78, True),
+])
+def test_shared_burst_cannot_bridge_contracted_cores(middle, last, joined):
+    provider = session()
+    base = angles(0, 45, middle, last)
+    for copies, delta in ((0, 0), (1, 0), (1, -.1), (20, .1)):
+        rows = base.copy()
+        for i in range(copies):
+            key = f"e{i}"
+            rows[key] = replace(face(key, math.cos(math.radians(middle + delta))), burst="c")
+        result = provider.propose(request(rows))
+        groups = partition(result)
+        assert any("b" in group and "d" in group for group in groups) is joined
+        assert set().union(*groups) == set(rows)
+        assert provider.propose(request(dict(reversed(rows.items())))) == result
+
+
+def test_independent_burst_mean_controls_evidence_cutoff_and_priority():
+    rows = angles(15, 35, 35, 55)
+    rows["c"] = replace(rows["c"], burst="b")
+    owner = gallery.Constraints(links=(("a", "b"), ("c", "d")))
+    vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
+    # The full mean is .911, but assigning the shared burst to only
+    # one side gives .853. Use the lower of the two direct reductions.
+    expected = min(math.fsum(math.sumprod(vectors[x], vectors[y]) for x, y in pairs) / 2
+                   for pairs in (("ac", "ad"), ("ad", "bd")))
+    sample = request(rows, constraints=owner)
+    accepted = session((("linkage", expected),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(accepted) == {tuple("abcd")}
+    assert accepted.groups[0].scores[0].score == expected
+    above = math.nextafter(expected, math.inf)
+    refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(refused) == {tuple("ab"), tuple("cd")}
+    # .893 beats independent .853 but loses to the inflated full mean.
+    competing = replace(owner, separations=(("d", "e"),))
+    result = session().propose(request(rows | {"e": face("e")}, constraints=competing))
+    assert partition(result) == {tuple("abe"), tuple("cd")}
+
+
+@pytest.mark.parametrize("scores, linked_wins", [((1., .5, .95), False), ((.95, .99, .96), True)])
+def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wins):
+    provider = session()
+    for first, second, other, query in permutations("abcd"):
+        rows = {k: replace(face(k, s), burst="B") for k, s in zip((first, second, other), scores)}
+        rows[query] = face(query)
+        owner = gallery.Constraints(links=((first, second),), separations=((second, other),))
+        result = provider.propose(request(rows, constraints=owner))
+        winner = (first, second, query) if linked_wins else (other, query)
+        assert tuple(sorted(winner)) in partition(result)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, linked):
+    from gpu_accelerated_face_detection import _proposals
+
+    provider = package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=2), Space(id="y", dimension=2)),
+        policy=Policy(id="p", weights=(("x", 1.), ("y", 0.)), thresholds=THRESHOLDS),
+    )
+    size = 64
+    rows = {str(i): replace(face(str(i)), vectors={
+        "x": face("x").vectors["x"], "y": face("y", i / size).vectors["x"],
+    }) for i in range(size)}
+    owner = gallery.Constraints(links=(("0", "1"),) if linked else ())
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    result = provider.propose(request(rows, constraints=owner))
+    assert partition(result) == {tuple(sorted(rows))}
+    assert all(item.score == 1. for item in result.groups[0].scores)
+    assert calls <= 2 * size**2
+    invalid = replace(rows["0"], vectors=rows["0"].vectors | {"y": b"invalid"})
+    assert provider.propose(request({"0": invalid})).status == "invalid-input"
+    missing = provider.propose(request({"0": face("0")}))
+    assert missing.review == {"0": ("missing-branch",)}
+
+
+def test_exchangeable_frames_cannot_nominate_again_after_the_first_joins():
+    rows = angles(0, 33, 50)
+    for copies in (0, 20):
+        for i in range(copies):
+            rows[f"copy{i}"] = replace(rows["b"], photo=f"copy{i}")
+        result = session().propose(request(rows))
+        # b prefers c. Their mean to a is below cutoff, even though
+        # each copy alone would clear it via the shared neighbor c.
+        assert partition(result) == {("a",), ("b", "c")} | {(f"copy{i}",) for i in range(copies)}
+        assert result.review == {}
+
+
 @pytest.mark.parametrize("degrees, expected", [
     ((0, 15, 32), {("a", "b", "c")}),
     ((0, 20, 50), {("a", "b"), ("c",)}),

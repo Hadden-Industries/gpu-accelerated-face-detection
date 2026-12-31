@@ -2,29 +2,46 @@
 
 import heapq
 import math
+from collections import Counter
 
 from ._ranking import _dot
 from .gallery import Evidence
 
 
-def _nominate(representatives, rows, score, check):
+def _nominate(representatives, rows, contributing, score, check):
     """Nominate mutual top-two or directed top-two with a shared neighbor.
 
     Each core gets at most two votes, ordered by best real representative
-    score then observation ID. Repeated frames cannot occupy both slots.
-    Select candidates separately for each source so two people at the same
-    event can each nominate the appropriate person in another event.
+    score then observation ID. Representatives are already unique by burst
+    within each candidate. Only interchangeable singleton frames share a
+    nomination slot, in both directions. Keep all other copies unassigned,
+    since equal scoring vectors never establish an identity.
     """
+    photos = Counter()
+    for core in representatives:
+        check()
+        photos.update(core.photos)
+    slots = {}
+    for core in representatives:
+        check()
+        key = core.clear[0]
+        row = rows[key]
+        if row.burst and len(core.members) == 1 and not core.blocked and photos[row.photo] == 1:
+            slot = row.burst, contributing[key]
+        else:
+            slot = core
+        if slot not in slots or key < slots[slot].clear[0]:
+            slots[slot] = core
     nearest = {}
-    for source, examples in representatives.items():
-        best = {}
-        for target, others in representatives.items():
+    for source in slots.values():
+        candidates = []
+        for target in slots.values():
             check()
             if source == target or source.conflict(target):
                 continue
             choice = None
-            for first in examples:
-                for second in others:
+            for first in representatives[source]:
+                for second in representatives[target]:
                     check()
                     event = rows[second].burst
                     if event and event == rows[first].burst:
@@ -33,11 +50,8 @@ def _nominate(representatives, rows, score, check):
                     if choice is None or candidate < choice:
                         choice = candidate
             if choice is not None:
-                key = choice[1]
-                bucket = (rows[key].burst, None if rows[key].burst else rows[key].photo)
-                if bucket not in best or choice < best[bucket][0]:
-                    best[bucket] = choice, target
-        nearest[source] = {target for _, target in heapq.nsmallest(2, best.values())}
+                candidates.append((choice, target))
+        nearest[source] = {target for _, target in heapq.nsmallest(2, candidates)}
 
     edges = set()
     for source, neighbors in nearest.items():
@@ -60,7 +74,7 @@ def _bursts(keys, rows, check):
         check()
         event = rows[key].burst
         bursts.setdefault((event, None if event else key), []).append(key)
-    return bursts.values()
+    return bursts
 
 
 def _mean(bursts, vectors, weights, check):
@@ -74,7 +88,7 @@ def _mean(bursts, vectors, weights, check):
     result = {}
     for branch, _ in weights:
         means = []
-        for batch in bursts:
+        for batch in bursts.values():
             check()
             means.append(tuple(
                 math.fsum(values) / len(batch)
@@ -82,6 +96,28 @@ def _mean(bursts, vectors, weights, check):
             ))
         result[branch] = tuple(math.fsum(values) / len(means) for values in zip(*means))
     return result
+
+
+def _comparisons(left, right, check):
+    """Keep the full comparison and count shared events on one side at a time.
+
+    Every available orientation must support the join. With no independent
+    event on either side there is no supported comparison. Unknown events
+    have observation-specific keys, so only reliable events can overlap.
+    """
+    if left.keys().isdisjoint(right.keys()):
+        yield left.values(), right.values()
+        return
+    for own, other in ((left, right), (right, left)):
+        independent = []
+        for event, batch in own.items():
+            check()
+            if event not in other:
+                independent.append(batch)
+        if independent:
+            yield independent, other.values()
+    if left.keys() != right.keys():
+        yield left.values(), right.values()
 
 
 def _linkage(left, right, score, check):
@@ -104,12 +140,20 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     The nomination graph contracts after each merge. With N observations of
     total dimension D, at most 2N edges are live. Scan those edges at most
     O(N) times and rebuild only merged means. Accepted joins score each
-    cross pair directly once. Ordinary work is O(N²D), space O(ND) plus
-    constraints. Repeatedly indistinguishable competitors can add direct
-    comparisons when a core changes. Cache only live contenders. Exact
-    scores decide both membership and priority, with ID breaking ties.
+    cross pair directly at most three times. Ordinary work is O(N²D),
+    space O(ND) plus constraints. Overlap or indistinguishable competitors
+    can add direct comparisons when a core changes. Cache only live
+    contenders. The lowest direct mean across supported comparisons sets
+    admission, priority and published evidence, with ID breaking ties.
     """
-    edges = _nominate(representatives, rows, score, check)
+    # All required branches have been validated. A zero-weight branch
+    # cannot distinguish scores, including after a component contracts.
+    contributing = {}
+    for core in cores:
+        for key in core.clear:
+            check()
+            contributing[key] = tuple(vectors[key][branch] for branch, weight in weights if weight)
+    edges = _nominate(representatives, rows, contributing, score, check)
     bursts = {core: _bursts(core.clear, rows, check) for core in cores}
     means = {core: _mean(batch, vectors, weights, check) for core, batch in bursts.items()}
     # Each mean performs two fsum/divide steps on vectors with L2 norm
@@ -122,7 +166,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     for core in cores:
         check()
         uniform[core] = len(core.clear) == len(bursts[core]) and all(
-            vectors[key] == vectors[core.clear[0]] for key in core.clear
+            contributing[key] == contributing[core.clear[0]] for key in core.clear
         )
     while edges:
         contenders = []
@@ -134,6 +178,10 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             else:
                 similarity = _dot(means[left], means[right], weights)
                 upper, lower = similarity + guard, similarity - guard
+                # The full mean still bounds the minimum from above. Its
+                # lower bound could wrongly prune an independent competitor.
+                if not bursts[left].keys().isdisjoint(bursts[right].keys()):
+                    lower = -math.inf
             if upper < floor:
                 continue
             contenders.append((left, right, upper))
@@ -144,15 +192,17 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             if upper < floor:
                 continue
             if (left, right) not in exact:
-                if uniform[left] and uniform[right]:
+                values = []
+                for first, second in _comparisons(bursts[left], bursts[right], check):
+                    if not (uniform[left] and uniform[right]):
+                        values.append(_linkage(first, second, score, check))
+                        continue
                     # Identical stored vectors from distinct events can
                     # produce a star of tied edges. Sum the repeated dot
                     # by multiplication, preserving both rounding steps.
-                    count = len(left.clear) * len(right.clear)
-                    value = score(left.clear[0], right.clear[0]) * count / count
-                else:
-                    value = _linkage(bursts[left], bursts[right], score, check)
-                exact[left, right] = value
+                    count = len(first) * len(second)
+                    values.append(score(left.clear[0], right.clear[0]) * count / count)
+                exact[left, right] = min(values, default=-math.inf)
             value = exact[left, right]
             order = (-value, left.clear[0], right.clear[0])
             if value >= cutoff and (best is None or order < best):
@@ -166,7 +216,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         exact.pop((left, right))
         identical = (
             uniform.pop(right) and uniform[left]
-            and vectors[left.clear[0]] == vectors[right.clear[0]]
+            and contributing[left.clear[0]] == contributing[right.clear[0]]
         )
         left.absorb(right, [Evidence(
             first=left.clear[0], second=right.clear[0], score=-best[0], kind="linkage",
