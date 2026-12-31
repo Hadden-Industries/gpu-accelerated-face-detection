@@ -8,6 +8,8 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
+from dis import opmap
+from inspect import CO_GENERATOR
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, get_args
 
@@ -307,10 +309,59 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
     return None
 
 
+def _release_tracebacks(error: BaseException) -> None:
+    """Detach this call's frames when consuming an exception a supplier may reuse.
+
+    The first traceback frame is the active handler's frame. Descendants
+    retain it via f_back, even through a suppressed context. Preserve older
+    traceback tails and avoid dispatching to supplier exception overrides.
+    """
+    traceback = BaseException.__traceback__
+    head = traceback.__get__(error)
+    if head is None:
+        return
+    frames = {head.tb_frame}
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        tail = traceback.__get__(current)
+        previous = None
+        while tail is not None:
+            frame = tail.tb_frame
+            while frame is not None and frame not in frames:
+                frame = frame.f_back
+            if frame is None:
+                # Iteration can unwind a mapping's generator before the
+                # handler runs, severing f_back even for a live traceback.
+                # An explicit raise cannot have entered that generator, so
+                # anything following the raise belongs to an earlier use.
+                if (
+                    previous is None or tail.tb_frame.f_back is not None
+                    or not tail.tb_frame.f_code.co_flags & CO_GENERATOR
+                    or previous.tb_frame.f_code.co_code[previous.tb_lasti] == opmap["RAISE_VARARGS"]
+                ):
+                    break
+            frames.add(tail.tb_frame)
+            previous = tail
+            tail = tail.tb_next
+        traceback.__set__(current, tail)
+        for link in (BaseException.__cause__, BaseException.__context__):
+            related = link.__get__(current)
+            if related is not None:
+                pending.append(related)
+        if issubclass(type(current), BaseExceptionGroup):
+            pending.extend(BaseExceptionGroup.exceptions.__get__(current))
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank", "propose"],
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
+    _release_tracebacks(error)
     if isinstance(error, (CancelledError, AsyncCancelledError)):
         return "cancelled", f"{stage}-cancelled"
     if isinstance(error, _SolverLimit):
@@ -462,7 +513,8 @@ class _Session:
                     stage = "binding"
                     try:
                         stored = _stored(request, self._dimensions, self._reference.check)
-                    except (ValueError, TypeError, KeyError, OverflowError):
+                    except (ValueError, TypeError, KeyError, OverflowError) as error:
+                        _release_tracebacks(error)
                         return AnalysisFailure(
                             **bindings, operation=operation, stage=stage,
                             status="invalid-input", reason="stored-geometry-or-space",

@@ -10,7 +10,7 @@ from types import MappingProxyType
 from ._constraints import Contradiction, decisions
 from ._linkage import discover, event
 from ._ranking import _decode, _dot, _ineligible, _probe, _rows
-from ._session import _failure, _gallery_bindings
+from ._session import _failure, _gallery_bindings, _release_tracebacks
 from .gallery import Evidence, Group, Proposal, ProposalCoverage, ProposeFailure, ProposeRequest
 
 
@@ -311,9 +311,11 @@ def propose(request, description, dimensions, cancelled):
         policy = description.policy
         try:
             rows, vectors, review, known, anonymous = _snapshot(request, dimensions, policy.weights, check)
-        except Contradiction:
+        except Contradiction as error:
+            _release_tracebacks(error)
             return ProposeFailure(**bindings, status="invalid-input", reason="contradictory-constraints")
-        except (ValueError, KeyError, TypeError, OverflowError):
+        except (ValueError, KeyError, TypeError, OverflowError) as error:
+            _release_tracebacks(error)
             return ProposeFailure(**bindings, status="invalid-input", reason="invalid-gallery")
 
         def score(left, right):

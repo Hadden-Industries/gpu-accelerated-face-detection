@@ -1,6 +1,7 @@
 """Independent face-compute/1 gallery fixtures with no models or image data."""
 
 import errno
+import gc
 import math
 import struct
 import weakref
@@ -527,9 +528,7 @@ def test_cancellation_prevents_publication_and_permits_reuse(monkeypatch, phase)
 
 
 def test_offline_nonretention_and_bounded_diagnostics(monkeypatch):
-    import gc
     import socket
-    import weakref
 
     class Rows(dict):
         pass
@@ -584,9 +583,62 @@ def test_cancellation_probe_failure_during_gallery_read(error, status, reason):
             raise error
         return False
 
-    result = session(cancelled=probe).rank(request(rows=Rows(request().rows)))
-    assert (result.status, result.reason) == (status, reason)
-    assert "private" not in repr(result)
+    active = session(cancelled=probe)
+    borrowed = []
+    for _ in range(3):
+        failed = False
+        rows = Rows(request().rows)
+        borrowed.append(weakref.ref(rows))
+        result = active.rank(request(rows=rows))
+        assert (result.status, result.reason) == (status, reason)
+        assert "private" not in repr(result)
+        del rows
+    gc.collect()
+    assert all(ref() is None for ref in borrowed)
+    failed = False
+    assert active.rank(request()).status == "ok"
+
+
+@pytest.mark.parametrize("chain", ["cause", "context", "group"])
+@pytest.mark.parametrize("generator_history", [True, False])
+def test_nested_probe_failure_preserves_only_prior_traceback(chain, generator_history):
+    class Rows(dict):
+        pass
+
+    error = ValueError()
+
+    def history():
+        try:
+            raise error
+        except ValueError:
+            yield error.__traceback__
+
+    if generator_history:
+        prior, = history()
+    else:
+        try:
+            raise error
+        except ValueError:
+            prior = error.__traceback__
+
+    def probe():
+        try:
+            raise error
+        except ValueError:
+            if chain == "cause":
+                raise RuntimeError from error
+            if chain == "context":
+                raise RuntimeError from None
+        raise ExceptionGroup("probe", [error])
+
+    active = session(cancelled=probe)
+    rows = Rows(request().rows)
+    borrowed = weakref.ref(rows)
+    assert active.rank(request(rows=rows)).status == "failed"
+    del rows
+    gc.collect()
+    assert borrowed() is None
+    assert error.__traceback__ is prior
 
 
 @pytest.mark.parametrize("scores", [[], [.5], [math.nan] * 4, [math.inf] * 4])
@@ -603,15 +655,24 @@ def test_late_pressure_keeps_the_prefix_and_retries_only_the_failed_range(monkey
 
     actual = _ranking._score_block
     attempts = []
+    pressure = MemoryError()
 
     def interrupted(candidates, start, stop, branches, check):
         attempts.append((start, stop))
         if (start, stop) == (2, 4):
-            raise MemoryError
+            raise pressure
         return actual(candidates, start, stop, branches, check)
 
     monkeypatch.setattr(_ranking, "_score_block", interrupted)
-    result = session(block_size=2).rank(request())
+    class Rows(dict):
+        pass
+
+    rows = Rows(request().rows)
+    borrowed = weakref.ref(rows)
+    result = session(block_size=2).rank(request(rows=rows))
+    del rows
+    gc.collect()
+    assert borrowed() is None
     assert attempts == [(0, 2), (2, 4), (2, 3), (3, 4)]
     assert [m.observation for h in result.hits for m in h.matches] == ["b1", "b2", "c1", "d1"]
 

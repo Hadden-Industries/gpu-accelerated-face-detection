@@ -1202,6 +1202,37 @@ def test_invalid_prototypes_hints_policy_bindings_and_vectors_fail_atomically():
         assert not hasattr(result, "groups") and "private" not in repr(result)
 
 
+@pytest.mark.parametrize("failure", ["iteration", "context", "lookup"])
+def test_reused_mapping_error_releases_proposal_rows(failure):
+    import gc
+    import weakref
+
+    error = KeyError()
+
+    class Rows(dict):
+        def __iter__(self):
+            if failure != "lookup":
+                try:
+                    raise error
+                except KeyError:
+                    if failure == "context":
+                        raise ValueError from None
+                    raise
+            yield from super().__iter__()
+
+        def __getitem__(self, key):
+            raise error
+
+    rows = Rows(a=face("A"))
+    borrowed = weakref.ref(rows)
+    active = session()
+    result = active.propose(request(rows))
+    assert (result.status, result.reason) == ("invalid-input", "invalid-gallery")
+    del rows
+    gc.collect()
+    assert borrowed() is None
+
+
 def test_late_cancellation_resource_and_probe_failures_are_bounded_and_retryable(monkeypatch):
     import weakref
     import gc

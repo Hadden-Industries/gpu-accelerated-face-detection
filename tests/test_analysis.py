@@ -41,6 +41,25 @@ def _fixture_session(description, compute) -> Session:
     return _Session(description, assets=ASSETS, load=lambda _: compute)
 
 
+def test_reused_provider_failure_releases_caller_pixels():
+    import gc
+    import weakref
+
+    error = MemoryError()
+
+    def compute(*args):
+        raise error
+
+    active = _fixture_session(PROFILE, compute)
+    pixels = memoryview(RGB)
+    borrowed = weakref.ref(pixels)
+    result = active.analyze(replace(REQUEST, rgb=pixels))
+    assert (result.status, result.reason) == ("resource-limit", "analysis-memory")
+    del pixels
+    gc.collect()
+    assert borrowed() is None
+
+
 @pytest.mark.parametrize("field", ["token", "profile", "photo"])
 def test_rejected_bindings_cannot_carry_pixels(field):
     """Keep good bindings while rejecting a buffer in any identity slot."""

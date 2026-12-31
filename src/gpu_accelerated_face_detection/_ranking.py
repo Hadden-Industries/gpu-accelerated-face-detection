@@ -9,7 +9,10 @@ from types import MappingProxyType
 
 from ._constraints import Contradiction, exclusions
 from ._profile import _identifier
-from ._session import _failure, _gallery_bindings, _poll, _resource_kind, _valid_tier, _validate_pairs, _vectors
+from ._session import (
+    _failure, _gallery_bindings, _poll, _release_tracebacks, _resource_kind,
+    _valid_tier, _validate_pairs, _vectors,
+)
 from .analysis import Description
 from .gallery import (
     Coverage, GalleryRow, Match, PhotoHit, Query, RankFailure, Ranking, RankRequest,
@@ -166,6 +169,7 @@ def _compare(request, vectors, rows, blocked, policy, block_size, check, binding
         except (MemoryError, OSError) as error:
             if _resource_kind(error) != "memory" or width == 1:
                 raise
+            _release_tracebacks(error)
             # Even the final unfinished face can benefit from a smaller buffer.
             block_size = width // 2
         finally:
@@ -206,9 +210,11 @@ def rank(
         check()
         try:
             vectors, rows, blocked = _gallery(request, dimensions, check)
-        except Contradiction:
+        except Contradiction as error:
+            _release_tracebacks(error)
             return RankFailure(**bindings, status="invalid-input", reason="contradictory-constraints")
-        except (ValueError, KeyError, TypeError, OverflowError):
+        except (ValueError, KeyError, TypeError, OverflowError) as error:
+            _release_tracebacks(error)
             return RankFailure(**bindings, status="invalid-input", reason="invalid-gallery")
         if any(space not in vectors for space, _ in policy.weights):
             return RankFailure(**bindings, status="unavailable", reason="missing-query-branch")
