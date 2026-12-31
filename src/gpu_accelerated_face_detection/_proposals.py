@@ -38,15 +38,13 @@ class _Core:
             return "same-photo"
         return None
 
-    def absorb(self, other, evidence):
-        """Consume a compatible component without promoting a new person exemplar."""
+    def absorb(self, other):
+        """Consume compatible members. Each caller records its own decision order."""
         self.roots.update(other.roots)
         self.blocked.update(other.blocked)
         self.photos.update(other.photos)
         self.members.extend(other.members)
         self.clear.extend(other.clear)
-        self.scores.extend(other.scores)
-        self.scores.extend(evidence)
         # Snapshot indexes can still reference the retired object. Retaining
         # successive prefixes of a growing component would take square space.
         other.roots.clear()
@@ -54,7 +52,6 @@ class _Core:
         other.photos.clear()
         other.members.clear()
         other.clear.clear()
-        other.scores.clear()
 
 
 def _representatives(keys, rows, check, *, confirmed=False):
@@ -276,7 +273,8 @@ def _assign(anonymous, known, rows, score, limits, check, review):
                 check()
                 review.setdefault(key, set()).add(reason)
         else:
-            target.absorb(core, evidence)
+            target.absorb(core)
+            target.scores.extend(evidence)
     return novel, retained
 
 

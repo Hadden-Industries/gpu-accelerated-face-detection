@@ -3,7 +3,7 @@
 import math
 import struct
 from dataclasses import replace
-from itertools import permutations
+from itertools import combinations, permutations
 
 import pytest
 
@@ -1001,15 +1001,26 @@ def test_c3_replay_and_correct_without_stale_or_weak_bridge():
     assert ("b1", "b3") in partition(provider.propose(linked))
 
 
-def test_unconstrained_linkage_distances_against_scipy():
+@pytest.mark.parametrize("degrees, joins", [
+    ((0, 7, 18), ("ab", "ac")),
+    ((0, 5, 25, 26), ("cd", "ab", "ac")),
+    ((0, 1, 21, 26), ("ab", "cd", "ac")),
+    ((0, 0, 0, 0), ("ab", "ac", "ad")),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unconstrained_linkage_distances_against_scipy(degrees, joins, reverse):
     from scipy.cluster.hierarchy import linkage
 
-    rows = angles(0, 7, 18)
-    distances = [1 - math.cos(math.radians(x)) for x in (7, 18, 11)]
+    rows = angles(*degrees)
+    if reverse:
+        rows = dict(reversed(rows.items()))
+    distances = [1 - math.cos(math.radians(x - y)) for x, y in combinations(degrees, 2)]
     expected = linkage(distances, method="average")[:, 2]
     result = session().propose(request(rows))
     group, = result.groups
     assert [1 - s.score for s in group.scores] == pytest.approx(expected, abs=1e-7)
+    # SciPy supplies distances. The proposal contract determines tied representatives.
+    assert tuple(s.first + s.second for s in group.scores) == joins
 
 
 def test_missing_branches_and_inspection_tiers_survive_even_inside_owner_links():

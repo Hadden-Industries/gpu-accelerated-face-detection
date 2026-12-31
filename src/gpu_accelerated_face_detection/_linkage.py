@@ -603,6 +603,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             contributing[key] == contributing[core.clear[0]] for key in core.clear
         )
         uniform[core] = Counter(map(len, bursts[core].values())) if identical else None
+    history = []
     while edges:
         contenders = []
         floor = cutoff
@@ -672,9 +673,10 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             and contributing[left.clear[0]] == contributing[right.clear[0]]
         )
         extensions.begin_join(left, right)
-        left.absorb(right, [Evidence(
+        history.append(Evidence(
             first=left.clear[0], second=right.clear[0], score=-best[0], kind="linkage",
-        )])
+        ))
+        left.absorb(right)
         del means[right]
         updated = set()
         retained = {}
@@ -707,4 +709,14 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         bursts[left] = _bursts(left.clear, rows, check)
         uniform[left] = Counter(map(len, bursts[left].values())) if identical else None
         means[left] = _Means(bursts[left], vectors, weights, check)
+    # Independent branches can interleave before they join. Filter the
+    # chronological history by final membership without retaining retired cores.
+    survivors = {}
+    for core in means:
+        for key in core.clear:
+            check()
+            survivors[key] = core
+    for item in history:
+        check()
+        survivors[item.first].scores.append(item)
     return means.keys()
