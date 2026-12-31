@@ -244,8 +244,13 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
         return "runtime"
     if isinstance(error, FileNotFoundError):
         return "dependency"
-    if isinstance(error, OSError) and getattr(error, "winerror", None) in (126, 127):
-        # ERROR_MOD_NOT_FOUND and ERROR_PROC_NOT_FOUND can be plain OSError.
+    # Windows loader errors can be plain OSError even when a DLL or symbol is missing.
+    if isinstance(error, OSError) and getattr(error, "winerror", None) in (
+        126,   # ERROR_MOD_NOT_FOUND
+        127,   # ERROR_PROC_NOT_FOUND
+        182,   # ERROR_INVALID_ORDINAL
+        1157,  # ERROR_DLL_NOT_FOUND
+    ):
         return "dependency"
     return None
 

@@ -1173,6 +1173,8 @@ def test_assignment_launch_failure(monkeypatch, error, status, reason):
     ("partition", "file", "unavailable", "dependency-unavailable"),
     ("import", 126, "unavailable", "dependency-unavailable"),
     ("partition", 127, "unavailable", "dependency-unavailable"),
+    *((phase, code, "unavailable", "dependency-unavailable")
+      for phase, code in product(("import", "partition"), (182, 1157))),
 ])
 def test_assignment_worker_failure(monkeypatch, phase, code, status, reason):
     """Interrupt SciPy import or the solve inside the isolated worker."""
@@ -1311,7 +1313,7 @@ runpy.run_module(sys.argv[1], run_name="__main__")
         0xC0000135, 0xC0000138, 0xC0000139, 0xC0000139 - 2**32,
     )),
     *((code, "failed", "analysis-failed") for code in (
-        4, 8, 14, 120, 126, 127, 635, 1816, 0x20474650, 0xC0000005,
+        4, 8, 14, 120, 126, 127, 182, 635, 1157, 1816, 0x20474650, 0xC0000005,
     )),
 ])
 def test_assignment_loader_exit(monkeypatch, code, status, reason):
@@ -2235,9 +2237,12 @@ def test_verified_reference_load_failure_disables_both_operations(code, status, 
     (1816, "resource-limit", "parent-resource"),
     (1450, "resource-limit", "parent-resource"),
     (5, "failed", "failed"),
+    (1117, "failed", "failed"),
     (2, "unavailable", None),
     (126, "unavailable", None),
     (127, "unavailable", None),
+    (182, "unavailable", None),
+    (1157, "unavailable", None),
 ])
 def test_parent_os_failure(stage, code, status, suffix):
     """Both operations share verified setup, bounded failures and pixel lifetime."""
@@ -2248,7 +2253,7 @@ def test_parent_os_failure(stage, code, status, suffix):
             raise OSError(errno.ENOMEM, "private path")
         error = OSError(0, "private path", None, code)
         # A conflicting translation must never override the original Windows error.
-        error.errno = errno.ENOMEM if code in (4, 1450, 1816, 5, 2, 126, 127) else errno.EINVAL
+        error.errno = errno.EINVAL if suffix == "memory" else errno.ENOMEM
         if stage == "analysis" and code in (5, 14):
             error.errno = errno.EMFILE
         raise error
