@@ -212,7 +212,7 @@ class _BatchTokens:
 
         Split by one column at a time, including diagonal scores. Even a
         singleton still probes all unresolved classes. Symmetry then permits
-        substituting either operand in a reduction for this fixed gallery.
+        substituting either operand within this fixed set of observations.
         """
         representatives = {}
         for key, vector in self.inputs.items():
@@ -281,25 +281,55 @@ class _Extensions:
     dot sums for growing burst pairs. A miss rescans just that pair.
     """
 
-    def __init__(self, observations, score, check, batches):
+    def __init__(self, contributing, score, check):
         # Allow both generations of one growing burst against all rivals.
-        self.limit = 2 * observations
+        self.limit = 2 * len(contributing)
         self.score = score
         self.check = check
-        self.batches = batches
+        self.contributing = contributing
+        self.batches = _BatchTokens(contributing, check)
         self.raw = OrderedDict()
         self.pending = {}
         self.evicted = False
         self.tried_refinement = False
 
+    def prepare_round(self, contenders, floor):
+        """Prove interchangeability only for observations that can compete.
+
+        A later round may introduce a distinguishing score column. Restore
+        vector identities before using any tokens in that round. Pending
+        sums and exact totals refer to actual observations and remain valid.
+        """
+        if not self.evicted:
+            return
+        if self.tried_refinement and len(self.batches.inputs) == len(self.contributing):
+            return
+        # Visit each core once even when many contenders share an endpoint.
+        cores = set()
+        for left, right, upper in contenders:
+            self.check()
+            if upper >= floor:
+                cores.update((left, right))
+        active = {}
+        for core in cores:
+            for key in core.clear:
+                self.check()
+                active[key] = self.contributing[key]
+        if self.tried_refinement:
+            if active.keys() <= self.batches.inputs.keys():
+                return
+            batches = _BatchTokens(self.contributing, self.check)
+        else:
+            # Pay for at most one streamed O(N²D) refinement per discovery.
+            self.tried_refinement = True
+            batches = _BatchTokens(active, self.check)
+            if not batches.refine(self.score):
+                return
+        self.batches = batches
+        self.raw.clear()
+
     def begin_join(self, left, right, bursts):
         """Invalidate only reductions whose endpoints are about to change."""
-        # Pay for at most one O(N²D) refinement, only under cache pressure
-        # and between rounds. Pending sums refer to real batches, not tokens.
-        if self.evicted and not self.tried_refinement:
-            if self.batches.refine(self.score):
-                self.raw.clear()
-            self.tried_refinement = True
         predecessors = {}
         for key in tuple(self.pending):
             self.check()
@@ -684,8 +714,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     bounds = {}
     exact = {}
     totals = {}
-    batches = _BatchTokens(contributing, check)
-    extensions = _Extensions(len(contributing), score, check, batches)
+    extensions = _Extensions(contributing, score, check)
     uniform = {}
     for core in cores:
         check()
@@ -714,8 +743,9 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
                 continue
             contenders.append((left, right, upper))
             floor = max(floor, lower)
+        extensions.prepare_round(contenders, floor)
         _score_uniform(contenders, floor, uniform, bursts, score, exact, totals, check)
-        keys = _ReductionKeys(bursts, batches, check)
+        keys = _ReductionKeys(bursts, extensions.batches, check)
         best = None
         for bucket, reuse in _score_buckets(contenders, floor, bounds, exact, keys, check):
             scores = {}

@@ -742,10 +742,15 @@ def test_interleaved_extensions(monkeypatch, size, repeated, bridge):
     assert 0 < max(forward, calls) <= 2 * len(rows)**2
 
 
-@pytest.mark.parametrize("size, perturb, distinct", [
-    (40, 0., False), (5, 2**-24, False), (40, 0., True), (40, 2**-24, True),
+@pytest.mark.parametrize("size, perturb, distinct, singleton", [
+    (40, 0., False, None), (5, 2**-24, False, None),
+    (40, 0., True, None), (40, 2**-24, True, None),
+    (40, 0., True, (0., 1.)), (40, 0., True, (0., -1.)),
+    (12, 0., True, (.8, -.6)),
 ])
-def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct):
+def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct, singleton):
+    from random import Random
+
     from gpu_accelerated_face_detection import _proposals
 
     # Distinct photos in eight events per owner component. The tiny
@@ -757,13 +762,15 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct)
     links = []
     expected = [("a", "b", 1.)]
     anchors = coefficients * 2
+    late = singleton is not None and singleton[0] > 0
+    step = 2**-38 if late else 2**-80
     for i in range(1, size + 1):
         first = f"c{i:02}-0"
         for event, c in enumerate(coefficients):
             key = f"c{i:02}-{event}"
             index = 8 * i + event if distinct else i
             rows[key] = replace(face(key), burst=str(event),
-                                vectors={"x": struct.pack("<ff", c, index * 2**-80)})
+                                vectors={"x": struct.pack("<ff", c, index * step)})
             if key != first:
                 links.append(owner_pair(first, key))
         # Each prior component contributes once within each event pair.
@@ -772,6 +779,22 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct)
                  for a in coefficients for b in coefficients] if prior else []
         terms = anchors + means
         expected.append(("a", first, math.fsum(terms) / len(terms)))
+
+    members = tuple(rows)
+    cutoff = expected[-1][2] if perturb else .8
+    if singleton:
+        # Either disconnected or nominated below the floor. Only the late
+        # contender can reach the floor, once all eight events have grown.
+        rows["z"] = replace(face("z"), vectors={"x": struct.pack("<ff", *singleton)})
+        if late:
+            x, y = struct.unpack("<ff", rows["z"].vectors["x"])
+            dots = [x * coefficients[0] + y * (8 * i + e) * step
+                    for i in range(1, size + 1) for e in range(8)]
+            assert len(set(dots)) == len(dots)
+            means = [math.fsum(dots[e::8]) / size for e in range(8)]
+            cutoff = math.fsum([x, x] + means) / 10
+            assert cutoff != math.fsum([x, x] + dots[:8]) / 10
+            expected.append(("a", "z", cutoff))
 
     direct = _proposals._dot
     calls = 0
@@ -787,10 +810,11 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct)
 
     monkeypatch.setattr(_proposals, "_dot", count)
     sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
-    cutoff = expected[-1][2] if perturb else .8
     provider = session((("linkage", cutoff),) + THRESHOLDS[1:])
     result = provider.propose(sample)
-    assert partition(result) == {tuple(rows)}
+    separate = singleton is not None and not late
+    assert partition(result) == ({members, ("z",)} if separate else {tuple(rows)})
+    assert result.unassigned == (("z",) if separate else ()) and not result.review
     assert [(s.first, s.second, s.score) for s in result.groups[0].scores] == expected
     assert 0 < calls <= 2 * len(rows)**2
     calls = 0
@@ -798,6 +822,12 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct)
                       constraints=gallery.Constraints(links=tuple(reversed(links))))
     assert provider.propose(reverse) == result
     assert 0 < calls <= 2 * len(rows)**2
+    if singleton:
+        calls = 0
+        items = list(rows.items())
+        Random(75).shuffle(items)
+        assert provider.propose(replace(sample, rows=dict(items))) == result
+        assert 0 < calls <= 2 * len(rows)**2
     if distinct and not perturb:
         # Only the refinement compares an observation against itself.
         diagonal = None
@@ -805,6 +835,11 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct)
         assert interrupted.status == "cancelled" and not hasattr(interrupted, "groups")
         assert calls == diagonal
         assert provider.propose(sample) == result
+    if late:
+        above = session((("linkage", math.nextafter(cutoff, math.inf)),) + THRESHOLDS[1:])
+        rejected = above.propose(sample)
+        assert partition(rejected) == {members, ("z",)}
+        assert rejected.unassigned == ("z",)
     if perturb:
         above = session((("linkage", math.nextafter(cutoff, math.inf)),) + THRESHOLDS[1:])
         # All subsequent joins tie at this cutoff.
