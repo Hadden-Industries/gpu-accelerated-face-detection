@@ -883,7 +883,8 @@ def test_expanding_reduction_tokens_check_both_directions():
 
     # Each pair agrees internally. The only distinguishing dot crosses
     # cohorts. Reintroduce a copy of b after it has shared a token with a.
-    vectors = {"a": (1., 0.), "b": (1., 2**-30), "copy": (1., 2**-30), "x": (-1., 0.),
+    vectors = {"a": (1., 0.), "b": (1., 2**-30), "copy": (1., 2**-30),
+               "x": (-1., 0.), "y": (-1., 0.),
                "c": (1., 2**-23), "d": (1., 2**-23 + 2**-46)}
     calls = set()
 
@@ -897,13 +898,86 @@ def test_expanding_reduction_tokens_check_both_directions():
     tokens.refine(score, ["a", "b"])
     shared = tokens.token(["a"])
     assert shared == tokens.token(["b"])
-    tokens.refine(score, ["copy", "x"])
+    tokens.refine(score, ["copy", "x", "y"])
     assert shared == tokens.token(["copy"])
+    mixed = tokens.token(["x", "b"])
+    assert mixed == tokens.token(["a", "y"])
     calls.clear()
     tokens.refine(score, ["c", "d"])
+    tokens.retain([{"stable": ["a", "y"], "moved": ["x", "b"], "copy": ["copy"]}])
     assert not any(left in "ab" and right in "ab" for left, right in calls)
     assert tokens.token(["a"]) != tokens.token(["b"]) == tokens.token(["copy"])
+    assert mixed == tokens.token(["a", "y"]) != tokens.token(["x", "b"])
     assert tokens.token(["c"]) != tokens.token(["d"])
+
+
+def test_repeated_splits_preserve_unrelated_burst_sums(monkeypatch):
+    from gpu_accelerated_face_detection import _linkage, _proposals
+
+    # Each late z distinguishes one more +/- pair in A. Their contributions
+    # cancel in A's mean. No split changes any earlier S-to-S product.
+    size = 20
+    dimension = 2 * size + 2
+    d, c, seed = 2**-9, 1 - 2**-17, 1 - 2**-18
+    rows = {}
+
+    def add(key, burst, x, coordinates):
+        vector = [x] + [0.] * (dimension - 1)
+        for index, value in coordinates.items():
+            vector[index] = value
+        data = struct.pack(f"<{dimension}f", *vector)
+        rows[key] = gallery.GalleryRow(photo=key, burst=burst, tier="clear", vectors={"x": data})
+
+    for i in range(1, size + 1):
+        add(f"a{i:02}m", "A", 1., {size + i + 1: -2**-30})
+        add(f"a{i:02}p", "A", 1., {size + i + 1: 2**-30})
+    root = "a01m"
+    links = tuple(owner_pair(root, key) for key in rows if key != root)
+    add("b", "B", 1., {})
+    add("r00", "S", seed, {1: d})
+    expected = [(root, "b", 1.), (root, "r00", seed)]
+    for i in range(1, size + 1):
+        add(f"r{i:02}", "S", c, {i + 1: d})
+        add(f"z{i:02}", "S", c, {i + 1: d, 1: -d, size + i + 1: d})
+        mean = (seed * c + (i - 1) * c * c) / i
+        expected.append((root, f"r{i:02}", math.fsum([c, c, mean]) / 3))
+    for i in range(1, size + 1):
+        # z's offset against r00 cancels its match with r_i.
+        mean = (seed * c + size * c * c + (i - 1) * (c * c + d * d)) / (size + i)
+        expected.append((root, f"z{i:02}", math.fsum([c, c, mean]) / 3))
+
+    direct, reduce = _proposals._dot, _linkage._Extensions._sum
+    dots = prefix = 0
+
+    def count(*args):
+        nonlocal dots
+        dots += 1
+        return direct(*args)
+
+    def observe(self, first, second):
+        nonlocal prefix
+        before = dots
+        result = reduce(self, first, second)
+        if len(first) > 1:
+            prefix += dots - before
+        return result
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    monkeypatch.setattr(_linkage._Extensions, "_sum", observe)
+    provider = package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=dimension),),
+        policy=Policy(id="p", weights=(("x", 1.),), thresholds=THRESHOLDS),
+    )
+    sample = request(rows, constraints=gallery.Constraints(links=links))
+    result = provider.propose(sample)
+    assert partition(result) == {tuple(sorted(rows))}
+    assert [(s.first, s.second, s.score) for s in result.groups[0].scores] == expected
+    assert prefix <= (2 * size + 1)**2
+    prefix = 0
+    reverse = replace(sample, rows=dict(reversed(rows.items())),
+                      constraints=gallery.Constraints(links=tuple(reversed(links))))
+    assert provider.propose(reverse) == result
+    assert prefix <= (2 * size + 1)**2
 
 
 @pytest.mark.parametrize("linked, repeated, outlier, shared", [

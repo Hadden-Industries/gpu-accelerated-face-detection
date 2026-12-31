@@ -232,6 +232,7 @@ class _BatchTokens:
         Old classes need only new columns. New rows must agree against every
         column, including retired contenders. Keep cohorts separate except
         for identical inputs. Each ordered pair is probed at most once.
+        Return whether the raw sums must switch from vectors to probe IDs.
         """
         new = []
         for key in self.inputs if active is None else active:
@@ -257,26 +258,44 @@ class _BatchTokens:
             for key in group:
                 self.check()
                 aliases[key] = group[0]
-        # The first proof replaces vector identities. Later expansions
-        # preserve every cached sum unless a previous class actually split.
-        invalidate = not old or any(aliases[key] != alias for key, alias in self.aliases.items())
+        moved = set()
+        for key, alias in self.aliases.items():
+            self.check()
+            if aliases[key] != alias:
+                moved.add(key)
         self.aliases = aliases
-        if invalidate:
+        if not old:
             self.batches.clear()
             self.shapes.clear()
-        return invalidate
+            return True
+        # A representative stays first in its own subclass. A newly split
+        # subclass gets a previously unused ID. Old numerical shapes and
+        # their sums therefore stay valid, but a batch containing any moved
+        # probe (including a duplicate vector) must resolve its shape again.
+        if moved:
+            for identity, (_, _, probes) in tuple(self.batches.items()):
+                self.check()
+                if not moved.isdisjoint(probes):
+                    del self.batches[identity]
+        return False
 
     def token(self, batch):
         identity = batch[0], len(batch)
         if identity not in self.batches:
             counts = Counter()
+            probes = []
             for key in batch:
                 self.check()
                 vector = self.inputs[key]
-                counts[self.aliases[self.probes[vector]] if self.aliases else vector] += 1
+                if self.aliases:
+                    probe = self.probes[vector]
+                    probes.append(probe)
+                    counts[self.aliases[probe]] += 1
+                else:
+                    counts[vector] += 1
             shape = frozenset(counts.items())
             # Raw sums may outlive this shape. Never recycle their tokens.
-            self.batches[identity] = shape, self.shapes.setdefault(shape, object())
+            self.batches[identity] = shape, self.shapes.setdefault(shape, object()), probes
         return self.batches[identity][1]
 
     def retain(self, events_by_core):
@@ -287,7 +306,7 @@ class _BatchTokens:
                 self.check()
                 identity = batch[0], len(batch)
                 if identity in self.batches:
-                    shape, token = batches[identity] = self.batches[identity]
+                    shape, token, _ = batches[identity] = self.batches[identity]
                     shapes[shape] = token
         self.batches, self.shapes = batches, shapes
 
