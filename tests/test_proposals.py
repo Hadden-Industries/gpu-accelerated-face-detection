@@ -1202,6 +1202,21 @@ def test_invalid_prototypes_hints_policy_bindings_and_vectors_fail_atomically():
         assert not hasattr(result, "groups") and "private" not in repr(result)
 
 
+@pytest.mark.parametrize("target", ["rows", "prototypes"])
+def test_proposal_reader_failure(target):
+    class Broken(dict):
+        def __getitem__(self, key):
+            raise OSError(0, "private", None, 1157)
+
+    active = session()
+    prototypes = {"P": ("a",)}
+    sample = request({"a": face("a")}, prototypes=prototypes, constraints=known(prototypes))
+    result = active.propose(replace(sample, **{target: Broken(getattr(sample, target))}))
+    assert (result.status, result.reason) == ("failed", "propose-failed")
+    assert "private" not in repr(result)
+    assert active.propose(sample).status == "ok"
+
+
 @pytest.mark.parametrize("failure", ["iteration", "context", "lookup", "coroutine", "async-generator", "vectors"])
 @pytest.mark.parametrize("history", ["generator", "coroutine"])
 def test_reused_mapping_error_releases_proposal_rows(failure, history):

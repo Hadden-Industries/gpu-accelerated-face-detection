@@ -1,5 +1,6 @@
 """Exercise the private OpenCV reference through G1 with model-free doubles."""
 
+from concurrent.futures import CancelledError
 from dataclasses import replace
 import errno
 from fractions import Fraction
@@ -2623,6 +2624,26 @@ def test_failed_original_never_needs_flip():
     assert result.status == "ok" and len(encoder.edges) == 1
     face, = result.observations.values()
     assert face.missing == {"xy": "invalid-vector"}
+
+
+@pytest.mark.parametrize("error, status", [
+    (FileNotFoundError("private"), "failed"), (ImportError("private"), "failed"),
+    (OSError(0, "private", None, 126), "failed"),
+    (OSError(0, "private", None, 1816), "resource-limit"),
+    (KeyError("private"), "invalid-input"), (CancelledError("private"), "cancelled"),
+])
+def test_stored_reader_failure(error, status):
+    class Records(dict):
+        def __getitem__(self, key):
+            raise error
+
+    request = reembed_request()
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(Detector(), encoder)
+    result = active.reembed(replace(request, geometry=Records(request.geometry)))
+    assert (result.stage, result.status) == ("binding", status)
+    assert "private" not in repr(result) and not encoder.aligned
+    assert active.reembed(request).status == "ok"
 
 
 @pytest.mark.parametrize("declared", [1, 2, 3])

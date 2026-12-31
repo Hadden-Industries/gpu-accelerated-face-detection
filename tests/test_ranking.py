@@ -430,6 +430,31 @@ def test_complete_gallery_reads_each_caller_value_once():
 
 
 @pytest.mark.parametrize("target", ["rows", "query", "excluded-row"])
+def test_rank_reader_failure(target):
+    class Rows(dict):
+        def __len__(self):
+            raise FileNotFoundError("private")
+
+    class Vectors(dict):
+        def __iter__(self):
+            raise ImportError("private")
+
+    active = session()
+    sample = request()
+    if target == "rows":
+        broken = replace(sample, rows=Rows(sample.rows))
+    elif target == "query":
+        broken = replace(sample, query=replace(sample.query, vectors=Vectors(sample.query.vectors)))
+    else:
+        row = sample.rows["a2"]
+        broken = replace(sample, rows={"a2": replace(row, vectors=Vectors(row.vectors))})
+    result = active.rank(broken)
+    assert (result.status, result.reason) == ("failed", "rank-failed")
+    assert "private" not in repr(result)
+    assert active.rank(sample).status == "ok"
+
+
+@pytest.mark.parametrize("target", ["rows", "query", "excluded-row"])
 def test_truncated_mapping_refused_before_scoring(target, monkeypatch):
     from gpu_accelerated_face_detection import _ranking
 

@@ -395,7 +395,9 @@ def _failure(
         return "resource-limit", f"{stage}-memory"
     if resource == "unspecified":
         return "resource-limit", f"{stage}-parent-resource"
-    dependency = _dependency_kind(error)
+    # Stored geometry and the base-only gallery read caller mappings without
+    # loading providers. A reader's missing file or module says nothing about availability.
+    dependency = None if stage in ("binding", "rank", "propose") else _dependency_kind(error)
     if dependency == "runtime":
         return "unavailable", "runtime-unavailable"
     if dependency == "dependency":
