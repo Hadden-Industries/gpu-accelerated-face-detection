@@ -276,8 +276,8 @@ def _score_uniform(contenders, floor, uniform, bursts, score, exact, check):
             exact[left, right] = _uniform_minimum(bursts[left], bursts[right], total, costs, check)
 
 
-class _DisjointScores:
-    """Reuse only the numerical reduction for disjoint edges in one round.
+class _ReductionKeys:
+    """Identify equivalent numerical reductions within one round.
 
     Both fsum levels are insensitive to permutation. Preserve multiplicity
     within and across events, including the divisors at both levels. Intern
@@ -288,32 +288,59 @@ class _DisjointScores:
         self.bursts = bursts
         self.contributing = contributing
         self.check = check
+        self.event_shapes = {}
+        self.events = {}
         self.shapes = {}
         self.tokens = {}
-        self.scores = {}
 
-    def _token(self, core):
+    def _endpoint(self, core, shared):
         if core not in self.tokens:
-            events = Counter()
-            for batch in self.bursts[core].values():
+            events = self.events[core] = {}
+            for event, batch in self.bursts[core].items():
                 vectors = Counter()
                 for key in batch:
                     self.check()
                     vectors[self.contributing[key]] += 1
-                events[frozenset(vectors.items())] += 1
-            shape = frozenset(events.items())
+                batch_shape = frozenset(vectors.items())
+                events[event] = self.event_shapes.setdefault(batch_shape, len(self.event_shapes))
+            shape = frozenset(Counter(events.values()).items())
             self.tokens[core] = self.shapes.setdefault(shape, len(self.shapes))
-        return self.tokens[core]
+        dropped = Counter()
+        for event in shared:
+            self.check()
+            dropped[self.events[core][event]] += 1
+        return self.tokens[core], frozenset(dropped.items())
 
-    def score(self, left, right, score):
-        """Symmetric dots and full reductions permit swapping endpoints."""
-        a, b = self._token(left), self._token(right)
-        key = min(a, b), max(a, b)
-        if key not in self.scores:
-            self.scores[key] = _linkage(
-                self.bursts[left].values(), self.bursts[right].values(), score, self.check,
-            )
-        return self.scores[key]
+    def key(self, left, right, estimates):
+        """Each orientation drops events on one side against the full other.
+
+        Their pairing across sides is irrelevant. Symmetric dots allow
+        swapping the two complete endpoints, including their deductions.
+        """
+        # Only disjoint edges have just the full comparison.
+        shared = ()
+        if len(estimates) > 1:
+            shared = _shared(self.bursts[left], self.bursts[right], self.check)
+        return frozenset((self._endpoint(left, shared), self._endpoint(right, shared)))
+
+
+def _score_buckets(contenders, floor, bounds, exact, check):
+    """Keep variable-size overlap keys for only one common endpoint at a time.
+
+    Each shared set fits in its distinct opposite core, so all deductions
+    in one bucket together fit in linear space. Disjoint keys have fixed size.
+    """
+    buckets = {}
+    for left, right, upper in contenders:
+        check()
+        if upper < floor:
+            continue
+        common = None
+        if (left, right) not in exact and len(bounds[left, right]) > 1:
+            # A growing burst can be expensive even with very few events.
+            common = left if len(left.clear) >= len(right.clear) else right
+        buckets.setdefault(common, []).append((left, right, upper))
+    return buckets.values()
 
 
 def _linkage(left, right, score, check):
@@ -339,8 +366,8 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     cross pair directly at most three times. Ordinary work is O(N²D),
     space O(ND) plus constraints. New bounds scan the smaller event
     set per edge, at most N events across a merged core's neighbors.
-    Cache live scalar estimates and scores. Disjoint contenders share
-    identical reductions within a round. Distinct near ties or overlaps
+    Cache live scalar estimates and scores. Contenders share identical
+    reductions within each round's buckets. Distinct near ties or overlaps
     can still require extra direct reductions or a product
     of distinct size counts per distinct uniform bucket each round.
     The lowest direct mean across supported comparisons sets
@@ -391,27 +418,28 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             contenders.append((left, right, upper))
             floor = max(floor, lower)
         _score_uniform(contenders, floor, uniform, bursts, score, exact, check)
-        disjoint = _DisjointScores(bursts, contributing, check)
+        keys = _ReductionKeys(bursts, contributing, check)
         best = None
-        for left, right, upper in contenders:
-            check()
-            if upper < floor:
-                continue
-            if (left, right) not in exact:
-                estimates = bounds[left, right]
-                # Only disjoint edges have just the full comparison.
-                if len(estimates) == 1:
-                    exact[left, right] = disjoint.score(left, right, score)
-                else:
-                    exact[left, right] = _direct_minimum(
-                        (bursts[left], bursts[right]), estimates, guard, score, check,
-                    )
-            value = exact[left, right]
-            order = (-value, left.clear[0], right.clear[0])
-            if value >= cutoff and (best is None or order < best):
-                best = order
-                pair = left, right
-                floor = value
+        for bucket in _score_buckets(contenders, floor, bounds, exact, check):
+            scores = {}
+            for left, right, upper in bucket:
+                check()
+                if upper < floor:
+                    continue
+                if (left, right) not in exact:
+                    estimates = bounds[left, right]
+                    key = keys.key(left, right, estimates)
+                    if key not in scores:
+                        scores[key] = _direct_minimum(
+                            (bursts[left], bursts[right]), estimates, guard, score, check,
+                        )
+                    exact[left, right] = scores[key]
+                value = exact[left, right]
+                order = (-value, left.clear[0], right.clear[0])
+                if value >= cutoff and (best is None or order < best):
+                    best = order
+                    pair = left, right
+                    floor = value
         if best is None:
             break
         left, right = pair

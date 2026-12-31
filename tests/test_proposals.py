@@ -365,11 +365,12 @@ def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
     assert 0 < max(forward, calls) <= 5 * len(rows)**2
 
 
-@pytest.mark.parametrize("linked, repeated, outlier", [
-    (False, False, False), (True, False, False), (True, True, False),
-    (False, False, True), (True, False, True),
+@pytest.mark.parametrize("linked, repeated, outlier, shared", [
+    (False, False, False, 0), (True, False, False, 0), (True, True, False, 0),
+    (False, False, True, 0), (True, False, True, 0),
+    (True, False, True, 1), (True, False, True, 2),
 ])
-def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, repeated, outlier):
+def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, repeated, outlier, shared):
     from gpu_accelerated_face_detection import _proposals
 
     provider = package.open_gallery_reference(
@@ -388,6 +389,13 @@ def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, rep
         rows["0"] = replace(rows["0"], vectors=rows["0"].vectors | {"x": struct.pack("<ff", 1., 2**-13)})
         if linked:
             links = tuple((str(i), str(i + 1)) for i in range(0, size, 2))
+            # Share one or both frames of every alternative. A private
+            # event also requires the opposite independent comparison.
+            if shared:
+                links = links[1:]  # Two independent anchors for nomination.
+            for pair in links:
+                for key in pair[:shared]:
+                    rows[key] = replace(rows[key], burst="S")
     owner = gallery.Constraints(links=links)
     direct = _proposals._dot
     calls = 0
@@ -410,6 +418,27 @@ def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, rep
     assert provider.propose(request({"0": invalid})).status == "invalid-input"
     missing = provider.propose(request({"0": face("0")}))
     assert missing.review == {"0": ("missing-branch",)}
+
+
+@pytest.mark.parametrize("winner, other", [("c", "d"), ("d", "c")])
+@pytest.mark.parametrize("close", [False, True])
+def test_equal_overlap_counts_keep_distinct_dropped_vectors(winner, other, close):
+    rows = angles(0, 30, 0, 0)
+    if close:
+        # Both contenders survive priority pruning. Dropping b now
+        # leaves the lower dot, reversing which event the winner shares.
+        rows = angles(0, 0, 20, 20)
+        rows["b"] = replace(rows["b"], vectors={"x": struct.pack("<ff", 1., 2**-50)})
+    rows[winner] = replace(rows[winner], burst="a" if close else "b")
+    rows[other] = replace(rows[other], burst="b" if close else "a")
+    owner = gallery.Constraints(links=(("a", "b"),), separations=(("c", "d"),))
+    vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
+    dots = [math.sumprod(vectors[k], vectors[winner]) for k in "ab"]
+    expected = math.fsum(dots) / 2
+    assert min(dots) < expected < max(dots)
+    result = session().propose(request(rows, constraints=owner))
+    assert partition(result) == {("a", "b", winner), (other,)}
+    assert result.groups[0].scores[0].score == expected
 
 
 def test_uniform_equal_shapes_keep_distinct_close_dots():
