@@ -277,7 +277,8 @@ def inspect_frame(
     Supply a trusted, already prepared Reference. Keep pixels stable until
     return. A smaller global pass (e.g. 640) joins the original association
     before keys are assigned. Optional validation checks both pinned models
-    before inference and tests associated boxes on CPU before recognition.
+    before inference and classifies every associated box on CPU before
+    recognition starts for any face in the frame.
     Invalid inputs and malformed results raise
     ValueError, cancellation raises concurrent.futures.CancelledError,
     allocation failures raise MemoryError and other faults raise RuntimeError.
@@ -341,19 +342,22 @@ def _inspect(
         sources[str(len(faces))] = frozenset(face.source for face in group)
         faces.append(_merge(group, settings.weighted))
     decisions = {}
-    rows = []
-    for i, face in enumerate(faces):
-        key = str(i)
-        if validator is not None:
+    rejected = {}
+    if validator is not None:
+        for i, face in enumerate(faces):
+            key = str(i)
             box, landmarks = _publish_geometry(face.box, face.landmarks)
             decisions[key] = validator.classify(image, box)
             if decisions[key] == "rejected":
-                rows.append((key, Observation(
+                rejected[key] = Observation(
                     box=box, landmarks=landmarks, score=face.score, tier="unusable",
                     vectors={}, missing={reference.space.id: "unavailable"},
-                )))
-                continue
-        rows.append((key, reference._observe(image, face)))
+                )
+    rows = []
+    for i, face in enumerate(faces):
+        key = str(i)
+        observation = rejected[key] if key in rejected else reference._observe(image, face)
+        rows.append((key, observation))
     dimensions = {reference.space.id: reference.space.dimension}
     original = _observations(tuple(rows), (), width, height, dimensions, reference.check)
     eligible = {k: v for k, v in original.items() if decisions[k] != "rejected"} if decisions else original

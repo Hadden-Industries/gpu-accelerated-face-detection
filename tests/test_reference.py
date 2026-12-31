@@ -295,6 +295,32 @@ def test_presence_aborts_before_recognition(presence, fault):
     assert not reference.encoder.aligned and len(blobs) == (1 if fault in ("shape", "cancel") else 2)
 
 
+@pytest.mark.parametrize("fault", ["nan", "cancel", None])
+def test_presence_finishes_frame_before_recognition(presence, fault):
+    from gpu_accelerated_face_detection import review
+
+    models, _, blobs, outputs = presence
+    outputs.extend([mesh_result(-2), mesh_result(np.nan if fault == "nan" else -2)])
+
+    def check():
+        if fault == "cancel" and not outputs:
+            raise CancelledError
+
+    encoder = Encoder(*([[1, 0]]*4))
+    reference = session(Detector([review_row(300), review_row(900)]), encoder, check, tiles=False)._reference
+    pixels = memoryview(bytes(1280*800*3))
+    if fault:
+        with pytest.raises(CancelledError if fault == "cancel" else ValueError):
+            review.inspect_frame(reference, 1280, 800, pixels, validation=models)
+        assert not encoder.aligned and not encoder.edges
+    else:
+        result = review.inspect_frame(reference, 1280, 800, pixels, validation=models)
+        assert list(result.validation.items()) == [("0", "retained"), ("1", "retained")]
+        assert [(k, v.box[0]) for k, v in result.observations.items()] == [("0", 200), ("1", 800)]
+        assert [row[0] for _, row in encoder.aligned] == [200, 800] and len(encoder.edges) == 4
+    assert len(blobs) == 2 and not outputs
+
+
 def quality_face(**changes):
     cues = analysis.QualityCues(eye_distance=32, roll_degrees=-15, mean_luma=50, laplacian_variance=80)
     return replace(analysis.Observation(
