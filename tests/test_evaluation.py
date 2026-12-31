@@ -123,6 +123,34 @@ def calibration():
     return ev.Scope(photos, (), (), ()), ev.Run("single", images, (), (), (), (), 0, 100)
 
 
+def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_gain():
+    faces = (ev.Face("A", box(10), "a"), ev.Face("B", box(14), "b"))
+    group = ev.Photo("group", "e", "f", faces)
+    photos = (group, ev.Photo("negative", "n", "g", ()))
+    first = ev.Detection(box(11), .5)
+    duplicate = replace(first, score=.9)
+    below = replace(first, score=.49)
+    negative = ev.ImageResult("negative", ())
+    images = (ev.ImageResult("group", (below, first, duplicate)), negative)
+    report = ev.detect(photos, images, .5)
+    reversed_group = replace(group, faces=faces[::-1])
+    reversed_images = (replace(images[0], detections=images[0].detections[::-1]), negative)
+    assert ev.detect((reversed_group, photos[1]), reversed_images, .5) == report
+    for counts in (report.primary, report.strict):
+        assert (counts.tp, counts.fp, counts.misses, counts.matched) == (1, 1, 1, {"A"})
+
+    calibration_scope, single = calibration()
+    scope = ev.Scope(photos, (), (), ())
+    frozen = ev.freeze(calibration_scope, scope, single, POINT, replace(single, profile="dual"), POINT)
+    base = replace(single, images=(ev.ImageResult("group", (first,)), negative))
+    candidate = replace(base, profile="dual", images=images)
+    assert report.primary.fp_per_photo <= frozen.budget
+    assert not frozen.compare(base, candidate).detection_gain
+    adjacent = ev.ImageResult("group", (first, ev.Detection(box(12), .9)))
+    improved = frozen.compare(base, replace(candidate, images=(adjacent, negative)))
+    assert improved.detection_gain and improved.candidate.detection.strict.tp == 2
+
+
 def test_frozen_budget_and_combined_gains_never_credit_ties_regressions_or_swapped_failures():
     calibration_scope, single = calibration()
     scope, run = pilot()

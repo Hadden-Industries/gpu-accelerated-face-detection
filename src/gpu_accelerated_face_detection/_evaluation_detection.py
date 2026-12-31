@@ -145,7 +145,8 @@ def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> 
 
     if not faces or not boxes:
         return set()
-    rectangles = [_rectangle(box) for box in sorted(boxes)]
+    # One column per geometry. The tally still charges every kept prediction.
+    rectangles = [_rectangle(box) for box in sorted(set(boxes))]
     columns, offsets = [], [0]
     ordered = sorted(faces, key=lambda face: face.id)
     for face in ordered:
@@ -156,7 +157,7 @@ def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> 
             if overlap >= threshold * (area + other - overlap):
                 columns.append(i)
         offsets.append(len(columns))
-    graph = csr_array(([1] * len(columns), columns, offsets), shape=(len(faces), len(boxes)))
+    graph = csr_array(([1] * len(columns), columns, offsets), shape=(len(faces), len(rectangles)))
     assignment = maximum_bipartite_matching(graph, perm_type="column")
     return {f.id for f, column in zip(ordered, assignment, strict=True) if column >= 0}
 
