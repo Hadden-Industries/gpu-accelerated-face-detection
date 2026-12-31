@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 import gpu_accelerated_face_detection as package
-from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, Space
+from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, ReembedRequest, Space
 from gpu_accelerated_face_detection.gallery import (
     Constraints, Coverage, GalleryRow, Query, RankFailure, Ranking, RankRequest,
 )
@@ -64,6 +64,50 @@ def request(**changes):
             "q": row("A", 1), "c1": row("C", .92), "b1": row("B", .94),
         },
     ) | changes))
+
+
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("to_rank", [False, True])
+def test_misrouted_requests_echo_only_shared_safe_bindings(operation, active, to_rank):
+    probes = []
+    provider = session(cancelled=lambda: probes.append(True)) if active else package.open_session()
+    fields = dict(token="t", profile="f", photo="A", width=1, height=1, rgb=b"rgb")
+    pixels = (AnalyzeRequest(**fields) if operation == "analyze"
+              else ReembedRequest(**fields, geometry={}, spaces=("x",)))
+    call = provider.rank if to_rank else getattr(provider, operation)
+    sample = pixels if to_rank else request()
+    refused = call(sample)
+    assert (refused.status, refused.reason) == ("invalid-input", "request-binding")
+    assert refused.operation == ("rank" if to_rank else operation)
+    assert (refused.token, refused.profile) == ("t", "f")
+    assert (refused.revision if to_rank else refused.photo) == ""
+    assert call(replace(sample, token=b"private")).token == ""
+    assert not probes
+
+
+@pytest.mark.parametrize("policy", ["  ", b"p"])
+def test_policy_binding_precedes_availability_and_gallery_access(policy):
+    probes = []
+    for provider in (package.open_session(), session(cancelled=lambda: probes.append(True))):
+        result = provider.rank(request(policy=policy, rows=None))
+        assert (result.status, result.reason) == ("invalid-input", "request-binding")
+    assert not probes
+
+
+def test_rank_never_probes_unknown_objects():
+    attempts = []
+
+    class Unknown:
+        def __getattribute__(self, name):
+            attempts.append(name)
+            raise AssertionError
+
+    for provider in (package.open_session(), session()):
+        failure = provider.rank(Unknown())
+        assert failure.status == "invalid-input"
+        assert (failure.token, failure.profile, failure.revision) == ("", "", "")
+    assert not attempts
 
 
 @pytest.mark.parametrize("width", [1, 2, 4, 6])
@@ -238,6 +282,69 @@ def test_fusion_and_missing_branches(weights):
         result.ineligible["m"] = "unusable"
     refused = active.rank(request(rows=rows))
     assert refused.status == "unavailable" and not hasattr(refused, "hits")
+
+
+@pytest.mark.parametrize("extra", ["query", "row", "missing-required"])
+def test_self_row_checks_only_shared_payloads_and_never_completes_query(extra):
+    active = session(spaces=SPACES + (Space(id="y", dimension=2),))
+    sample = request()
+    both = {"x": vector(1), "y": vector(.5)}
+    if extra == "query":
+        sample = replace(sample, query=replace(sample.query, vectors=both))
+    else:
+        sample.rows["q"] = replace(sample.rows["q"], vectors=both)
+        if extra == "missing-required":
+            sample = replace(sample, query=replace(sample.query, vectors={"y": vector(.5)}))
+    result = active.rank(sample)
+    if extra == "missing-required":
+        assert (result.status, result.reason) == ("unavailable", "missing-query-branch")
+    else:
+        assert result.status == "ok"
+        assert result.coverage.excluded == 2 and result.coverage.scored == 4
+        assert [hit.photo for hit in result.hits] == ["B", "C", "D"]
+
+
+def test_complete_gallery_reads_each_caller_value_once():
+    class Once(dict):
+        def __getitem__(self, key):
+            if key in self.reads:
+                raise AssertionError
+            self.reads.add(key)
+            return super().__getitem__(key)
+
+        def __init__(self, **values):
+            super().__init__(values)
+            self.reads = set()
+
+    query = replace(request().query, vectors=Once(x=vector(1)))
+    vectors = Once(x=vector(.5))
+    rows = Once(b=replace(row("B", .5), vectors=vectors), q=row("A", 1))
+    result = session().rank(request(query=query, rows=rows))
+    assert [(hit.photo, hit.score) for hit in result.hits] == [("B", .5)]
+    assert rows.reads == {"b", "q"} and vectors.reads == query.vectors.reads == {"x"}
+
+
+@pytest.mark.parametrize("target", ["rows", "query", "excluded-row"])
+def test_truncated_mapping_refused_before_scoring(target, monkeypatch):
+    from gpu_accelerated_face_detection import _ranking
+
+    class Truncated(dict):
+        def __iter__(self):
+            yield next(super().__iter__())
+
+    attempts = []
+    monkeypatch.setattr(_ranking, "_score_block", lambda *args: attempts.append(True))
+    sample = request()
+    vectors = Truncated(x=vector(1), y=vector(.5))
+    if target == "rows":
+        sample = replace(sample, rows=Truncated(b=row("B", .8), c=row("C", .9)))
+    elif target == "query":
+        sample = replace(sample, query=replace(sample.query, vectors=vectors))
+    else:
+        sample.rows["a2"] = replace(sample.rows["a2"], vectors=vectors)
+    result = session(spaces=SPACES + (Space(id="y", dimension=2),)).rank(sample)
+    assert not attempts
+    assert (result.status, result.reason) == ("invalid-input", "invalid-gallery")
 
 
 class Repeated(dict):

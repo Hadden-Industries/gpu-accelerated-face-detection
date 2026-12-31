@@ -28,6 +28,7 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
     ):
         raise ValueError
     vectors = _vectors(query.vectors, dimensions)
+    expected = len(request.rows)
     rows = {}
     photos = {query.observation: query.photo}
     for key in request.rows:
@@ -41,10 +42,16 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
         ):
             raise ValueError
         payloads = _vectors(row.vectors, dimensions)
-        if key == query.observation and (row.photo != query.photo or payloads != vectors):
+        # Each side can supply a different subset. Only the query drives scoring.
+        if key == query.observation and (
+            row.photo != query.photo
+            or any(payloads[space] != vectors[space] for space in payloads.keys() & vectors.keys())
+        ):
             raise ValueError
         rows[key] = GalleryRow(photo=row.photo, tier=row.tier, vectors=payloads, burst=row.burst)
         photos[key] = row.photo
+    if len(rows) != expected:
+        raise ValueError
     _validate_pairs(request.pairs, photos, check)
     if any(photos[p.first] != photos[p.second] for p in request.pairs):
         raise ValueError
@@ -150,12 +157,11 @@ def rank(
     block_size: int, cancelled: Callable[[], bool] | None,
 ) -> Ranking | RankFailure:
     """Check all caller data before scoring. Never publish partial results."""
-    bindings = _rank_bindings(request)
+    bindings = _rank_bindings(request, description)
+    if isinstance(bindings, RankFailure):
+        return bindings
     policy = description.policy
-    if (
-        not all(bindings.values()) or request.profile != description.profile
-        or not _identifier(request.policy) or policy is None or request.policy != policy.id
-    ):
+    if policy is None:
         return RankFailure(**bindings, status="invalid-input", reason="request-binding")
 
     def check() -> None:

@@ -14,6 +14,7 @@ from gpu_accelerated_face_detection._session import _Session
 from gpu_accelerated_face_detection.analysis import (
     AnalyzeRequest, Description, Observation, Pair, Policy, Session, Space,
 )
+from gpu_accelerated_face_detection.gallery import Query, RankRequest
 
 PROFILE = Description(
     profile="fixture-1",
@@ -88,6 +89,25 @@ def test_rgb_acquisition_memory_failure(monkeypatch):
     monkeypatch.setattr("gpu_accelerated_face_detection._session._pixels", exhausted)
     result = open_session().analyze(REQUEST)
     assert result.status == "resource-limit" and "private" not in repr(result)
+
+
+@pytest.mark.parametrize("changes", [{"profile": "other"}, {"policy": "other"}, {}])
+def test_inactive_rank_validates_known_profile_and_policy_without_reading_rows(changes):
+    reads = []
+
+    class Unreadable(UserDict):
+        def __iter__(self):
+            reads.append(True)
+            raise AssertionError
+
+    sample = RankRequest(
+        token="t", profile=PROFILE.profile, revision="r", policy=PROFILE.policy.id,
+        query=Query(observation="q", photo="A", vectors={}), rows=Unreadable(), limit=1,
+    )
+    result = _Session(PROFILE).rank(replace(sample, **changes))
+    expected = ("invalid-input", "request-binding") if changes else ("unavailable", "rank-unavailable")
+    assert (result.status, result.reason) == expected
+    assert not reads
 
 
 def test_discovery_and_missing_runtime():
@@ -287,6 +307,18 @@ B2 = replace(
 B3 = replace(B1, box=(2.0, 0.0, 3.0, 2.0), vectors={}, missing={"xy": "occluded"})
 REPEAT = Pair(first="b1", second="b2", kind="possible-repeat")
 DISTINCT = Pair(first="b3", second="b1", kind="distinct")
+
+
+def test_truncated_adapter_mapping_cannot_hide_undeclared_payload():
+    class Truncated(UserDict):
+        def __iter__(self):
+            yield "xy"
+
+    face = replace(B1, vectors=Truncated(B1.vectors, undeclared=b"bad"))
+    session = _fixture_session(PROFILE, lambda *_: ((("b1", face),), ()))
+    result = session.analyze(REQUEST)
+    assert result.status == "failed"
+    assert (result.stage, result.reason) == ("result", "invalid-result")
 
 
 class RepeatingKeys(UserDict):

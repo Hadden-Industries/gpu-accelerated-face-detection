@@ -29,14 +29,17 @@ type _Compute = Callable[[int, int, memoryview], tuple[_Rows, tuple[Pair, ...]]]
 
 
 def _snapshot[T](source: Mapping[str, T], allowed: dict) -> dict[str, T]:
-    """Detach declared keys without letting dict conversion hide repetitions."""
+    """Detach declared keys, rejecting repeated or incomplete iteration."""
     if not isinstance(source, Mapping):
         raise ValueError
+    expected = len(source)
     values = {}
     for key in source:
         if type(key) is not str or key not in allowed or key in values:
             raise ValueError
         values[key] = source[key]
+    if len(values) != expected:
+        raise ValueError
     return values
 
 
@@ -395,25 +398,19 @@ class _Session:
 
     def rank(self, request: RankRequest) -> Ranking | RankFailure:
         """No numerical comparison provider was selected."""
-        bindings = _rank_bindings(request)
-        if not all(bindings.values()):
-            return RankFailure(**bindings, status="invalid-input", reason="request-binding")
+        bindings = _rank_bindings(request, self._description)
+        if isinstance(bindings, RankFailure):
+            return bindings
         return RankFailure(**bindings, status="unavailable", reason="rank-unavailable")
 
     def _run(self, request, expected):
         """Share operation admission, pixel lifetime and bounded failure reporting."""
-        bindings = dict(token="", profile="", photo="")
+        bindings = _request_bindings(request, "photo")
         operation = "reembed" if expected is ReembedRequest else "analyze"
         stage: FailureStage = "binding"
         try:
-            # Echo safe bindings even on a wrong operation, without probing foreign objects.
-            if type(request) is AnalyzeRequest or type(request) is ReembedRequest:
-                for name in bindings:
-                    value = getattr(request, name)
-                    if type(value) is str:
-                        bindings[name] = value
             if type(request) is not expected or not all(map(_identifier, bindings.values())) or (
-                self._description.profile is not None and request.profile != self._description.profile
+                self._description.profile is not None and bindings["profile"] != self._description.profile
             ):
                 return AnalysisFailure(
                     **bindings, operation=operation, stage=stage, status="invalid-input", reason="request-binding",
@@ -455,12 +452,27 @@ class _Session:
             return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)
 
 
-def _rank_bindings(request: RankRequest) -> dict[str, str]:
-    """Echo identifiers without probing foreign records."""
-    bindings = dict(token="", profile="", revision="")
-    if type(request) is RankRequest:
+def _request_bindings(request: object, field: Literal["photo", "revision"]) -> dict[str, str]:
+    """Echo common plain strings from known records only, even on a wrong call."""
+    bindings = {"token": "", "profile": "", field: ""}
+    kind = type(request)
+    if kind is AnalyzeRequest or kind is ReembedRequest or kind is RankRequest:
         for name in bindings:
-            value = getattr(request, name)
-            if _identifier(value):
+            value = getattr(request, name, "")
+            # Pixel failures echo plain strings. Ranking echoes only valid IDs.
+            if type(value) is str and (field == "photo" or _identifier(value)):
                 bindings[name] = value
+    return bindings
+
+
+def _rank_bindings(request: RankRequest, description: Description) -> dict[str, str] | RankFailure:
+    """Check known bindings before provider availability or gallery access."""
+    bindings = _request_bindings(request, "revision")
+    if (
+        type(request) is not RankRequest or not all(bindings.values())
+        or not _identifier(request.policy)
+        or (description.profile is not None and bindings["profile"] != description.profile)
+        or (description.policy is not None and request.policy != description.policy.id)
+    ):
+        return RankFailure(**bindings, status="invalid-input", reason="request-binding")
     return bindings
