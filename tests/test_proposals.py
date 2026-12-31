@@ -358,6 +358,44 @@ def test_join_reuses_only_unchanged_independent_means(coefficients, added, expec
         assert partition(refused) == {tuple(sorted((*keys[:2], keys[4]))), keys[2:4]}
 
 
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("extra", [0., 2**-53])
+@pytest.mark.parametrize("seed, added", ["ab", "ba"])
+def test_extended_mean_retains_unrounded_sums(inner, extra, seed, added):
+    # Both rivals tie against the seed, so ID chooses the added frame.
+    # Its tiny coordinate either leaves the exact sum halfway between
+    # floats or carries it to the next float. Exercise both fsum levels.
+    anchor = .375 if inner else .25
+    vectors = {
+        seed + "1": (1., 0., 0.),
+        seed + "2": (2**-53, 1., 0.),
+        seed + "3": (.25, anchor, math.sqrt(1 - .25**2 - anchor**2)),
+        added: (extra, 1., 0.),
+        "c": (1., 0., 0.),
+    }
+    rows = {
+        key: replace(face(key), burst="S" if inner and key in (seed + "1", seed + "2", added) else key,
+                     vectors={"x": struct.pack("<fff", *vector)})
+        for key, vector in vectors.items()
+    }
+    owner = gallery.Constraints(links=tuple(owner_pair(seed + "1", seed + i) for i in "23"))
+    expected = ((math.fsum([1., 2**-53, extra]) / 3 + .25) / 2 if inner
+                else math.fsum([1., 2**-53, .25, extra]) / 4)
+    sample = request(rows, constraints=owner)
+    for cutoff in (expected, math.nextafter(expected, math.inf)):
+        provider = package.open_gallery_reference(
+            profile="f", spaces=(Space(id="x", dimension=3),),
+            policy=Policy(id="p", weights=(("x", 1.),),
+                          thresholds=(("linkage", cutoff),) + THRESHOLDS[1:]),
+        )
+        result = provider.propose(sample)
+        if cutoff == expected:
+            assert partition(result) == {tuple(sorted(rows))}
+            assert result.groups[0].scores[-1].score == expected
+        else:
+            assert partition(result) == {tuple(sorted(rows.keys() - {"c"})), ("c",)}
+
+
 def test_minority_independent_event_keeps_inclusive_cutoff():
     rows = angles(0, 0, 30, 0, 0)
     rows["d"] = replace(rows["d"], burst="a")
@@ -439,6 +477,63 @@ def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size, linked
     for item in evidence[1:]:
         frame = struct.unpack("<fff", rows[item.second].vectors["x"])
         assert item.score == math.fsum(math.sumprod(a, frame) for a in anchors) / 2
+    forward = calls
+    calls = 0
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
+    assert 0 < max(forward, calls) <= 5 * len(rows)**2
+
+
+@pytest.mark.parametrize("events", [None, 1, 2, 64])
+def test_growing_full_mean_bounds_direct_work(monkeypatch, events):
+    from gpu_accelerated_face_detection import _proposals
+
+    size = 64
+    width = size + 1 if events is None else 2
+    provider = package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=width),),
+        policy=Policy(id="p", weights=(("x", 1.),), thresholds=THRESHOLDS),
+    )
+    # Distinct frames tie against each anchor and one another. The
+    # already joined frames pull the full mean below the independent one.
+    cosine = 15/16 if events is None else 1 - 2**-18
+    rows = {}
+    expected = [1.]
+    joined = set()
+    for i in range(2 * size + 1):
+        key = f"{i:03}"
+        vector = [1.] + [0.] * (width - 1)
+        burst = "A" if i < size else "B"
+        if i > size:
+            frame = i - size
+            vector[0] = cosine
+            if events is None:
+                vector[frame] = math.sqrt(31) / 16
+                burst = "S"
+            else:
+                # The second coordinate distinguishes shapes without
+                # changing any rounded dot at fixed dimension.
+                vector[1] = frame * 2**-80
+                burst = str((frame - 1) * events // size)
+            terms = [cosine, cosine] + [cosine**2] * len(joined)
+            expected.append(math.fsum(terms) / len(terms))
+            joined.add(burst)
+        rows[key] = replace(face(key), burst=burst, vectors={"x": struct.pack(f"<{width}f", *vector)})
+    links = tuple(owner_pair("000", key) for key in tuple(rows)[1:size])
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    sample = request(rows, constraints=gallery.Constraints(links=links))
+    result = provider.propose(sample)
+    assert partition(result) == {tuple(rows)}
+    evidence = result.groups[0].scores
+    assert tuple(item.second for item in evidence) == tuple(rows)[size:]
+    assert [item.score for item in evidence] == expected
     forward = calls
     calls = 0
     assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result

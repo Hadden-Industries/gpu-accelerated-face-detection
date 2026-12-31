@@ -2,7 +2,7 @@
 
 import heapq
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from fractions import Fraction
 
 from ._ranking import _dot
@@ -191,22 +191,121 @@ def _estimates(batches, means, weights, check):
     return sorted(estimates)
 
 
-def _direct_minimum(edge, estimates, guard, score, check, keys, reuse, independent):
+def _batch_pair(first, second):
+    """Identify exact observation sets even when endpoints swap.
+
+    Within a request components only grow by disjoint unions, so batches
+    containing a given member and having the same size must be identical.
+    """
+    return frozenset(((first[0], len(first)), (second[0], len(second))))
+
+
+class _Extensions:
+    """Extend evaluated reductions only when they contend again after a join.
+
+    An unordered key denotes the full sum. An ordered key drops shared
+    events from the first endpoint only. Keep at most one join's input
+    batches, shared by every affected edge, and a bounded set of exact
+    dot sums for growing burst pairs. A miss rescans just that pair.
+    """
+
+    def __init__(self, observations, score, check):
+        # Allow both generations of one growing burst against all rivals.
+        self.limit = 2 * observations
+        self.score = score
+        self.check = check
+        self.raw = OrderedDict()
+        self.pending = {}
+
+    def begin_join(self, left, right):
+        """Discard unconsumed extensions before either endpoint changes."""
+        self.pending.clear()
+        self.sizes = {left: len(left.clear), right: len(right.clear)}
+
+    def offer(self, merged, other, old, added, bursts, totals, disjoint):
+        """Prefer the larger predecessor if both nominated the same rival."""
+        full = totals.get(frozenset((old, other)))
+        for key, value in (
+            (frozenset((merged, other)), full),
+            ((merged, other), full if disjoint else totals.get((old, other))),
+            ((other, merged), full if disjoint else totals.get((other, old))),
+        ):
+            if value is None:
+                continue
+            previous = self.pending.get(key)
+            if previous is None or self.sizes[added] < previous[0]:
+                self.pending[key] = self.sizes[added], value, bursts[old], bursts[added], merged, other
+
+    def _sum(self, first, second):
+        key = _batch_pair(first, second)
+        if key in self.raw:
+            self.raw.move_to_end(key)
+            return self.raw[key]
+        total = Fraction()
+        for a in first:
+            for b in second:
+                self.check()
+                total += Fraction(self.score(a, b))
+        return total
+
+    def extend(self, key, bursts):
+        if key not in self.pending:
+            return None
+        _, total, old, added, growing, other = self.pending[key]
+        opposite = bursts[other]
+        drop = None if isinstance(key, frozenset) else key[0]
+        for event, extra in added.items():
+            self.check()
+            if drop is growing and event in opposite:
+                continue
+            if drop is other and event in opposite and event not in old:
+                # The opposite event was private. Its entire former
+                # column has left the reduction, so rebuild this direction.
+                return None
+            batch = bursts[growing][event]
+            for label, rival in opposite.items():
+                self.check()
+                if drop is other and label in bursts[growing]:
+                    continue
+                if event not in old:
+                    total += Fraction(_pair_mean(extra, rival, self.score, self.check))
+                    continue
+                prior = old[event]
+                before = self._sum(prior, rival)
+                after = before + self._sum(extra, rival)
+                self.raw[_batch_pair(batch, rival)] = after
+                if len(self.raw) > self.limit:
+                    self.raw.popitem(last=False)
+                # Both the direct sum and the outer sum round *before*
+                # division. Neither mean recovers its unrounded numerator.
+                total -= Fraction(float(before) / (len(prior) * len(rival)))
+                total += Fraction(float(after) / (len(batch) * len(rival)))
+        return total
+
+
+def _direct_minimum(edge, estimates, guard, score, check, keys, reuse, totals, extensions):
     """Only omit a reduction when it cannot lower the direct minimum."""
     if reuse and reuse.margins:
-        return reuse.minimum(edge, independent)
+        return reuse.minimum(edge, totals)
     batches = tuple(keys.bursts[core] for core in edge)
     minimum = math.inf
     for estimate, side in estimates:
         if estimate - guard > minimum:
             break
+        direction = frozenset(edge) if side == _FULL else (edge[side], edge[1 - side])
+        total = totals.get(direction)
+        if total is None:
+            total = extensions.extend(direction, keys.bursts)
+        if total is not None:
+            count = len(batches[0]) * len(batches[1])
+            if side != _FULL:
+                count -= len(_shared(*batches, check)) * len(batches[1 - side])
+            totals[direction] = total
+            minimum = min(minimum, float(total) / count)
+            continue
         if side == _FULL:
             first, second = batches[0].values(), batches[1].values()
         else:
-            direction = edge[side], edge[1 - side]
-            if direction in independent:
-                minimum = min(minimum, independent[direction])
-                continue
             other = batches[1 - side]
             first, second = [], other.values()
             for event, batch in batches[side].items():
@@ -214,10 +313,9 @@ def _direct_minimum(edge, estimates, guard, score, check, keys, reuse, independe
                 if event not in other:
                     first.append(batch)
         if reuse and reuse.expand(first, second, score, check):
-            return reuse.minimum(edge, independent)
-        value = _linkage(first, second, score, check)
-        if side != _FULL:
-            independent[direction] = value
+            return reuse.minimum(edge, totals)
+        total = totals[direction] = _linkage_sum(first, second, score, check)
+        value = float(total) / (len(first) * len(second))
         minimum = min(minimum, value)
     return minimum
 
@@ -248,8 +346,9 @@ def _margins(left, right, pair_mean, check):
     return total, (rows, columns)
 
 
-def _minimum(left, right, total, deductions, check, token, edge, independent):
+def _minimum(left, right, total, deductions, check, token, edge, totals):
     """Subtract shared events from just one side per supported orientation."""
+    totals[frozenset(edge)] = total
     minimum = float(total) / (len(left) * len(right))
     shared = _shared(left, right, check)
     if shared:
@@ -263,12 +362,12 @@ def _minimum(left, right, total, deductions, check, token, edge, independent):
                     check()
                     subtotal -= costs[token(own[event])]
                 value = float(subtotal) / (count * len(other))
-                independent[direction] = value
+                totals[direction] = subtotal
                 minimum = min(minimum, value)
     return minimum
 
 
-def _score_uniform(contenders, floor, uniform, bursts, score, exact, independent, check):
+def _score_uniform(contenders, floor, uniform, bursts, score, exact, totals, check):
     """Group new uniform contenders by direct dot and unordered full shapes.
 
     Intern each histogram once this round. Keep scalar tokens per edge and
@@ -298,7 +397,7 @@ def _score_uniform(contenders, floor, uniform, bursts, score, exact, independent
             check()
             costs = deductions if tokens[left] <= tokens[right] else deductions[::-1]
             exact[left, right] = _minimum(
-                bursts[left], bursts[right], total, costs, check, len, (left, right), independent,
+                bursts[left], bursts[right], total, costs, check, len, (left, right), totals,
             )
 
 
@@ -389,13 +488,13 @@ class _SharedLinkage:
         self.margins = _margins(*counts, mean, check)
         return True
 
-    def minimum(self, edge, independent):
+    def minimum(self, edge, totals):
         """Align deductions with the stored endpoint order, even after ID swaps."""
         left, right = edge
         if self.keys.tokens[left] != self.keys.tokens[self.cores[0]]:
             left, right = right, left
         return _minimum(self.keys.events[left], self.keys.events[right], *self.margins,
-                        self.keys.check, lambda value: value, (left, right), independent)
+                        self.keys.check, lambda value: value, (left, right), totals)
 
 
 def _score_buckets(contenders, floor, bounds, exact, keys, check):
@@ -438,11 +537,11 @@ def _pair_mean(first, second, score, check):
     return math.fsum(pairs()) / (len(first) * len(second))
 
 
-def _linkage(left, right, score, check):
-    """Stream direct reference dots in two reductions, including nonedges."""
-    return math.fsum(
-        _pair_mean(first, second, score, check) for first in left for second in right
-    ) / (len(left) * len(right))
+def _linkage_sum(left, right, score, check):
+    """Keep the exact outer sum of rounded pair means, including nonedges."""
+    return sum((
+        Fraction(_pair_mean(first, second, score, check)) for first in left for second in right
+    ), Fraction())
 
 
 def _excluded(added, other, check):
@@ -465,12 +564,14 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
 
     The nomination graph contracts after each merge. With N observations of
     total dimension D, at most 2N edges are live. Scan those edges at most
-    O(N) times and rebuild only merged means. Accepted joins score each
-    cross pair directly at most three times. Ordinary work is O(N²D),
+    O(N) times and rebuild only merged means. Each contender has at most
+    three orientations. Ordinary work is O(N²D),
     space O(ND) plus constraints. New bounds scan the smaller event
     set per edge, at most N events across a merged core's neighbors.
-    Cache live scalar estimates and scores. Contenders share identical
-    reductions within each round's buckets. Distinct near ties or overlaps
+    Contenders share identical reductions within each round's buckets.
+    Extend evaluated sums across one join, retaining up to 2N exact raw
+    sums per request. Recompute missing burst pairs directly, or the
+    orientation if no suitable predecessor survives. Near ties or overlaps
     can still require extra direct reductions or a product
     of distinct size counts per distinct uniform bucket each round.
     The lowest direct mean across supported comparisons sets
@@ -493,9 +594,8 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     guard = 64 * math.ulp(1.)
     bounds = {}
     exact = {}
-    # (X, Y) stores the direct mean of events in X outside Y against
-    # all of Y. Unlike an edge minimum, it can survive growth of X.
-    independent = {}
+    totals = {}
+    extensions = _Extensions(len(contributing), score, check)
     uniform = {}
     for core in cores:
         check()
@@ -523,7 +623,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
                 continue
             contenders.append((left, right, upper))
             floor = max(floor, lower)
-        _score_uniform(contenders, floor, uniform, bursts, score, exact, independent, check)
+        _score_uniform(contenders, floor, uniform, bursts, score, exact, totals, check)
         keys = _ReductionKeys(bursts, contributing, check)
         best = None
         for bucket, reuse in _score_buckets(contenders, floor, bounds, exact, keys, check):
@@ -537,22 +637,23 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
                     endpoints = keys.endpoints(left, right, estimates)
                     key = frozenset(endpoints)
                     edge = left, right
-                    directions = ((endpoints[0], edge), (endpoints[1], edge[::-1]))
+                    directions = ((endpoints[0], edge), (endpoints[1], edge[::-1]),
+                                  (None, frozenset(edge)))
                     if key not in scores:
                         value = _direct_minimum(
-                            edge, estimates, guard, score, check, keys, reuse, independent,
+                            edge, estimates, guard, score, check, keys, reuse, totals, extensions,
                         )
                         # Equivalent edges can reverse order. Match both
                         # the full shape and the removed events' shapes.
                         scores[key] = value, {
-                            endpoint: independent[direction]
+                            endpoint: totals[direction]
                             for endpoint, direction in directions
-                            if direction in independent
+                            if direction in totals
                         }
                     value, reductions = scores[key]
                     for endpoint, direction in directions:
                         if endpoint in reductions:
-                            independent[direction] = reductions[endpoint]
+                            totals[direction] = reductions[endpoint]
                     exact[edge] = value
                 value = exact[left, right]
                 order = (-value, left.clear[0], right.clear[0])
@@ -570,6 +671,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             uniform.pop(right) and uniform[left]
             and contributing[left.clear[0]] == contributing[right.clear[0]]
         )
+        extensions.begin_join(left, right)
         left.absorb(right, [Evidence(
             first=left.clear[0], second=right.clear[0], score=-best[0], kind="linkage",
         )])
@@ -579,7 +681,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         for a, b in edges:
             check()
             if a in (left, right) or b in (left, right):
-                previous = exact.pop((a, b), None)
+                exact.pop((a, b), None)
                 estimates = bounds.pop((a, b), ())
                 old, other = (a, b) if a in (left, right) else (b, a)
                 # Only compatible edges may contribute to the priority
@@ -588,17 +690,19 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
                     updated.add(_edge(left, other))
                     # A disjoint edge's sole comparison serves either
                     # direction. An overlapping minimum never does.
-                    value = previous if len(estimates) == 1 else independent.get((old, other))
                     added = right if old is left else left
+                    disjoint = len(estimates) == 1
+                    extensions.offer(left, other, old, added, bursts, totals, disjoint)
+                    value = totals.get(frozenset((old, other)) if disjoint else (old, other))
                     if value is not None and _excluded(bursts[added], bursts[other], check):
                         retained[left, other] = value
             else:
                 updated.add((a, b))
-                for direction in ((a, b), (b, a)):
-                    if direction in independent:
-                        retained[direction] = independent[direction]
+                for direction in ((a, b), (b, a), frozenset((a, b))):
+                    if direction in totals:
+                        retained[direction] = totals[direction]
         edges = updated
-        independent = retained
+        totals = retained
         del bursts[right]
         bursts[left] = _bursts(left.clear, rows, check)
         uniform[left] = Counter(map(len, bursts[left].values())) if identical else None
