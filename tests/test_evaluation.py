@@ -75,6 +75,37 @@ def pilot():
     return scope, ev.Run("single", images, scope.enrollment, (*gallery, "reflection"), queries, (), 13, 4096)
 
 
+def test_event_false_positives_distinguish_clustered_duplicates_at_both_ious():
+    scope, run = pilot()
+    negative = ev.Photo("private-negative", "N", "N", ())
+    scope = replace(scope, photos=(*scope.photos, negative))
+
+    def report(duplicate):
+        images = [ev.ImageResult(negative.id, (ev.Detection(box(0), .9),))]
+        for image in run.images:
+            if image.photo in duplicate:
+                image = replace(image, detections=image.detections * 2)
+            elif image.photo == "U":
+                # Exactly .50 overlap with the unknown guest, a strict miss only.
+                image = replace(image, detections=(ev.Detection(box(17), .9),))
+            images.append(image)
+        return ev.score(scope, replace(run, images=tuple(images)), POINT)
+
+    clustered = report({"A1", "burst"})
+    separate = report({"A1", "EA"})
+    for result in (clustered, separate):
+        assert (result.detection.primary.fp, result.detection.strict.fp) == (3, 4)
+    assert clustered.by_event != separate.by_event
+    for result, expected in ((clustered, (2, 0)), (separate, (1, 1))):
+        events = {row.key: row for row in result.by_event}
+        assert (events["A1"].primary_fp, events["EA"].primary_fp) == expected
+        assert (events["A1"].strict_fp, events["EA"].strict_fp) == expected
+        assert (events["N"].primary_fp, events["N"].strict_fp) == (1, 1)
+        assert (events["U"].primary_fp, events["U"].strict_fp) == (0, 1)
+        assert all(row.primary_fp is row.strict_fp is None for row in result.by_person)
+        assert negative.id not in repr(result)
+
+
 def test_reflection_under_changed_light_rare_guest_miss_and_unknown():
     scope, run = pilot()
     result = ev.score(scope, run, POINT)
@@ -306,6 +337,23 @@ def test_contamination_across_confirmed_anchors_counts_only_original_decisions_a
     assert (groups.violations, groups.wrong, groups.abstentions) == (1, 1, 1)
     with pytest.raises(ValueError):
         frozen.compare(base, replace(dual, links=(ev.Link("union", "EA", "R2"),)))
+
+
+def test_support_separates_query_failures_from_enrollment_blocked_attempts():
+    scope, run = pilot()
+    queries = (*run.queries[:3], ev.Query("C", run.queries[-2].hits), *run.queries[4:])
+    result = ev.score(scope, replace(run, enrolled=("EB",), queries=queries), POINT)
+    assert result.search.all_attempts == ev.Coverage(5, 6)
+    events = {row.key: row for row in result.by_event}
+    people = {row.key: row for row in result.by_person}
+    for row in (events["A1"], events["C"], people["c"]):
+        assert row.failed_queries == 0
+        assert row.enrollment_blocked == 1
+    assert (events["A2"].failed_queries, events["A2"].enrollment_blocked) == (1, 0)
+    assert (people["a"].failed_queries, people["a"].enrollment_blocked) == (1, 1)
+    for rows in (result.by_event, result.by_person):
+        assert sum(row.failed_queries for row in rows) == 1
+        assert sum(row.enrollment_blocked for row in rows) == 2
 
 
 def test_unscorable_attempts_retain_coverage_but_never_contribute_to_retrieval():

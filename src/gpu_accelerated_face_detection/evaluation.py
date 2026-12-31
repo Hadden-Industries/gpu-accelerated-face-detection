@@ -389,15 +389,23 @@ class Report:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Support:
-    """Raw cluster support and mean known-query score, without independence assumptions."""
+    """Raw cluster support and mean known-query score, without independence assumptions.
+
+    False positives belong to events. Both counts are None for person rows.
+    All probes count, including unscorable ones. Only incomplete queries fail.
+    Enrollment blocks a completed query when its page remains unavailable.
+    """
 
     key: str
     photos: int
     labels: int
     misses: int
+    primary_fp: int | None
+    strict_fp: int | None
     known: int
     unknown: int
     failed_queries: int
+    enrollment_blocked: int
     wrong: int
     score: Fraction | None
 
@@ -416,13 +424,20 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search,
                 faces[key].append(face.id)
     for page in search.attempts:
         pages[getattr(page, by)].append(page)
+    if by == "event":
+        primary = dict(detection.primary.fp_by_photo)
+        strict = dict(detection.strict.fp_by_photo)
     result = []
     for key, originals in photos.items():
         scores = [p.score for p in pages[key] if p.kind == "known"]
         result.append(Support(
             key, len(originals), len(faces[key]),
             sum(f not in detection.primary.matched for f in faces[key]),
-            len(scores), sum(p.kind == "unknown" for p in pages[key]), sum(not p.available for p in pages[key]),
+            sum(primary[p] for p in originals) if by == "event" else None,
+            sum(strict[p] for p in originals) if by == "event" else None,
+            len(scores), sum(p.kind == "unknown" for p in pages[key]),
+            sum(not p.completed for p in pages[key]),
+            sum(p.completed and not p.available for p in pages[key]),
             sum(p.wrong for p in pages[key]), mean(scores) if scores else None,
         ))
     return tuple(result)

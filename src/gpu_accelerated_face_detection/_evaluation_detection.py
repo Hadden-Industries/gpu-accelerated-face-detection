@@ -60,13 +60,14 @@ class Recall:
 
 @dataclass(frozen=True, slots=True)
 class Counts(Recall):
-    """False positives include repeated predictions and hits on negatives."""
+    """Keep false positives for every original, including duplicates and hits on negatives."""
 
     fp: int
     photos: int
     small: Recall
     portrait: Recall
     matched: frozenset[str] = field(repr=False)
+    fp_by_photo: frozenset[tuple[str, int]] = field(repr=False)
 
     @property
     def fp_per_photo(self) -> Fraction:
@@ -198,16 +199,21 @@ def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: f
 
     def tally(threshold: Fraction) -> Counts:
         matched = set()
+        fp_by_photo = {}
         for photo in photos:
-            matched.update(_matched(photo.faces, kept[photo.id], threshold))
+            boxes = kept[photo.id]
+            hits = _matched(photo.faces, boxes, threshold)
+            matched.update(hits)
+            fp_by_photo[photo.id] = len(boxes) - len(hits)
 
         def subgroup(size: str) -> Recall:
             ids = {f.id for _, f in truth.values() if f.size == size}
             return Recall(len(ids & matched), len(ids - matched))
 
         return Counts(len(matched), len(truth) - len(matched),
-                      sum(map(len, kept.values())) - len(matched), len(photos),
-                      subgroup("small"), subgroup("portrait"), frozenset(matched))
+                      sum(fp_by_photo.values()), len(photos),
+                      subgroup("small"), subgroup("portrait"), frozenset(matched),
+                      frozenset(fp_by_photo.items()))
 
     return DetectionReport(tally(Fraction(1, 2)), tally(Fraction(3, 4)),
                            sum(i.detections is None for i in images),
