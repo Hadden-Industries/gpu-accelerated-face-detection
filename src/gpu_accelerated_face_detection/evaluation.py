@@ -16,8 +16,8 @@ from statistics import mean
 from typing import Literal
 
 from ._evaluation_detection import (
-    Detection, DetectionReport, Face, ImageResult, Photo, detect, identifier, labels, number,
-    rate, require, rows, unique,
+    Box, Detection, DetectionReport, Face, ImageResult, Photo, _rectangle, detect,
+    detect_with_unmatched, identifier, labels, number, rate, require, rows, unique,
 )
 
 
@@ -56,10 +56,14 @@ class Scope:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Extra:
-    """Indexed primary false positive. Use its unique observation ID in Hit.face."""
+    """Indexed distinct unmatched primary box. Use its observation ID in Hit.face.
+
+    Supply the kept detection's exact box when the original has repeated geometry.
+    """
 
     photo: str
     id: str
+    box: Box | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -104,9 +108,10 @@ class Run:
     is attempted, including repeated depictions. Omissions are failures. Supply
     all automatic links in order. Unlinked eligible faces abstained.
 
-    List every successfully indexed unmatched gallery detection in indexed_extras.
+    List every successfully indexed distinct unmatched gallery box in indexed_extras.
     None means unknown, () attests none. Combined trials with probes require
-    this inventory whenever the gallery has primary false positives. Counts
+    this inventory whenever any distinct gallery box remains unmatched at primary IoU.
+    Repetitions still incur false positives but cannot compete independently. Counts
     cannot verify which boxes yielded vectors or whether reported winners are
     faithful. Leave disputed identities out of the retrieval index and scores.
     """
@@ -353,23 +358,33 @@ def _winners(hits, indexed, other, restricted, excluded, people):
 
 
 def _extras(run: Run, gallery: set[str], truth: dict[str, tuple[Photo, Face]],
-            detection: DetectionReport, *, required: bool) -> tuple[Extra, ...]:
-    """Bound the declared successes by unmatched primary predictions on each original."""
-    fp = dict(detection.primary.fp_by_photo)
+            detection: DetectionReport, unmatched: dict[str, set[Box]], *, required: bool) -> tuple[Extra, ...]:
+    """Only distinct unmatched geometry may compete, even on a negative original."""
     if run.indexed_extras is None:
-        require(not required or not any(fp.get(photo) for photo in gallery))
+        require(not required or not any(unmatched.get(photo) for photo in gallery))
         return ()
     extras = rows(run.indexed_extras, Extra)
     require(unique(tuple(e.id for e in extras)).isdisjoint(truth))
+    fp = dict(detection.primary.fp_by_photo)
+    declared = Counter()
+    sources = set()
     for extra in extras:
-        require(identifier(extra.photo) in gallery and fp.get(extra.photo, 0) > 0)
-        fp[extra.photo] -= 1
+        photo = identifier(extra.photo)
+        require(photo in gallery and photo in unmatched)
+        declared[photo] += 1
+        require(declared[photo] <= len(unmatched[photo]))
+        if extra.box is None:
+            require(fp[photo] == len(unmatched[photo]))
+        else:
+            _rectangle(extra.box)
+            require(extra.box in unmatched[photo] and (photo, extra.box) not in sources)
+            sources.add((photo, extra.box))
     return extras
 
 
 def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
             truth: dict[str, tuple[Photo, Face]], decisions: _Decisions,
-            detection: DetectionReport, *, combined: bool) -> Search:
+            detection: DetectionReport, unmatched: dict[str, set[Box]], *, combined: bool) -> Search:
     """Check all submitted scores before excluding observations or truncating pages."""
     enrolled, indexed_faces = unique(run.enrolled), unique(run.indexed_faces)
     gallery = unique(scope.gallery)
@@ -381,7 +396,7 @@ def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
         indexed[truth[key][0].id].add(key)
     gallery_coverage = Coverage(len(indexed), len({truth[key][0].id for key in attempts}))
     people = {key: truth[key][1].person for key in indexed_faces}
-    for extra in _extras(run, gallery, truth, detection, required=combined and bool(scope.probes)):
+    for extra in _extras(run, gallery, truth, detection, unmatched, required=combined and bool(scope.probes)):
         indexed[extra.photo].add(extra.id)
     active = {truth[key][1].person for key in enrolled}
     probes = unique(tuple(p.face for p in rows(scope.probes, Probe)))
@@ -494,7 +509,7 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
     identifier(run.profile)
     require(type(run.reviews) is int and run.reviews >= 0)
     require(type(run.peak_bytes) is int and run.peak_bytes > 0)
-    detection = detect(scope.photos, run.images, point.detection)
+    detection, unmatched = detect_with_unmatched(scope.photos, run.images, point.detection)
     observed = detection.primary.matched
     if not combined:
         decoded = {i.photo for i in run.images if i.detections is not None}
@@ -502,7 +517,7 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
     truth = labels(scope.photos)
     decisions = _decisions(scope, truth)
     search = _search(scope, run, number(point.suggestion), observed, truth, decisions,
-                     detection, combined=combined)
+                     detection, unmatched, combined=combined)
     groups = _groups(scope, run, observed, truth, decisions, combined=combined)
     return Report(detection, search, groups, Fraction(100 * run.reviews, len(scope.photos)), run.peak_bytes,
                   _support_rows(scope, detection, search, "event"),

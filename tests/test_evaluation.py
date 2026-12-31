@@ -507,6 +507,29 @@ def test_nested_geometry_keeps_an_iou_advantage_smaller_than_float_precision():
     assert report.primary.matched == report.strict.matched == {"B"}
 
 
+@pytest.mark.parametrize(("labels", "boxes"), [(1, 128), (128, 1), (2, 128), (128, 2)])
+def test_unbalanced_matching_bounds_scaled_edges(monkeypatch, labels, boxes):
+    from gpu_accelerated_face_detection import _evaluation_detection as detection
+
+    sizes = []
+    original = detection.lcm
+
+    def observe(*denominators):
+        sizes.append(len(denominators))
+        return original(*denominators)
+
+    monkeypatch.setattr(detection, "lcm", observe)
+    faces = tuple(ev.Face(str(i), (0, 0, 1024 + i / 8192, 1024), "a") for i in range(labels))
+    proposals = tuple(ev.Detection((0, 0, 1024 + i / 8192, 1024), 1) for i in range(boxes))
+    photo = ev.Photo("p", "e", "f", faces[::-1])
+    report = ev.detect((photo,), (ev.ImageResult("p", proposals[::-1]),), .5)
+    for counts in (report.primary, report.strict):
+        assert counts.matched == {str(i) for i in range(min(labels, boxes))}
+        assert counts.fp == boxes - min(labels, boxes)
+    smaller = min(labels, boxes)
+    assert sum(sizes) <= (0 if smaller == 1 else 2 * smaller ** 2)
+
+
 def test_frozen_budget_and_combined_gains_never_credit_ties_regressions_or_swapped_failures():
     calibration_scope, single = calibration()
     scope, run = pilot()
@@ -652,6 +675,61 @@ def test_unattributed_gallery_detections_cannot_earn_combined_credit():
             ev.freeze(scope, heldout, single, POINT, candidate, POINT)
     # The detector's extra box produced no usable vector.
     assert frozen.compare(base, replace(dual, indexed_extras=())).retrieval_gain
+
+
+def test_matched_copy_cannot_bypass_a_separation_or_require_inventory():
+    scope, base, dual = extra_pilot()
+    frozen = frozen_pilot(replace(scope, separations=(("U", "R3"),)))
+    images = tuple(replace(i, detections=i.detections * 2) if i.photo == "R3" else i for i in base.images)
+    known = ev.Query("A1", (ev.Hit("R3", .9, "R3"),))
+    unknown = ev.Query("U", (ev.Hit("R3", .3, "extra"),))
+    candidate = replace(dual, images=images, queries=(known, unknown), indexed_extras=(ev.Extra("R3", "extra"),))
+    single = replace(candidate, profile="single", queries=(ev.Query("A1", None), unknown))
+    with pytest.raises(ValueError):
+        frozen.compare(single, candidate)
+    clean = replace(candidate, queries=(known, ev.Query("U", ())), indexed_extras=None)
+    result = frozen.compare(base, clean)
+    assert result.candidate.detection.primary.fp == 1
+    assert not result.candidate.search.pages[-1].informative
+    assert not result.retrieval_gain
+
+
+def test_mixed_copies_need_distinct_unmatched_sources():
+    scope, base, dual = extra_pilot()
+    frozen = frozen_pilot(replace(scope, separations=(("U", "R3"),)))
+    images = tuple(replace(i, detections=(*i.detections, *i.detections, ev.Detection(box(80), .49)))
+                   if i.photo == "R3" else i for i in dual.images)
+    known = ev.Query("A1", (ev.Hit("R3", .9, "R3"),))
+    unknown = ev.Query("U", (ev.Hit("R3", .3, "extra"),))
+    extra = ev.Extra("R3", "extra")
+    candidate = replace(dual, images=images, queries=(known, unknown), indexed_extras=(extra,))
+    with pytest.raises(ValueError):
+        frozen.compare(base, candidate)
+    valid = replace(extra, box=box(60))
+    for inventory in (None, (replace(extra, box=box(10)),), (replace(extra, box=box(80)),),
+                      (valid, replace(valid, id="second"))):
+        with pytest.raises(ValueError):
+            frozen.compare(base, replace(candidate, indexed_extras=inventory))
+    result = frozen.compare(base, replace(candidate, indexed_extras=(valid,)))
+    assert result.candidate.detection.primary.fp == 3
+    assert result.candidate.search.pages[-1].informative
+
+
+def test_tied_boxes_reserve_the_first_geometry_and_each_other_source_only_once():
+    scope, base, dual = extra_pilot()
+    frozen = frozen_pilot(scope)
+    # Equal IoUs at 9 and 11. Both input orders must reserve 9 for the label.
+    proposals = tuple(ev.Detection(box(x), .9) for x in (11, 9, 60, 9))
+    for order in (proposals, proposals[::-1]):
+        images = tuple(replace(i, detections=order) if i.photo == "R3" else i for i in dual.images)
+        first = ev.Extra("R3", "first", box(11))
+        second = ev.Extra("R3", "second", box(60))
+        candidate = replace(dual, images=images, indexed_extras=(first, second),
+                            queries=(ev.Query("A1", None), ev.Query("U", None)))
+        assert frozen.compare(base, candidate).candidate.detection.primary.fp == 3
+        for invalid in (box(9), box(11)):
+            with pytest.raises(ValueError):
+                frozen.compare(base, replace(candidate, indexed_extras=(first, replace(second, box=invalid))))
 
 
 def test_indexed_extra_can_win_an_original_without_supporting_identity():

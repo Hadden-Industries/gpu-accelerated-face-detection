@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from fractions import Fraction
+from heapq import nsmallest
 from math import lcm
 from typing import Literal
 
@@ -140,14 +141,15 @@ def labels(photos: tuple[Photo, ...]) -> dict[str, tuple[Photo, Face]]:
     return index
 
 
-def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> set[str]:
+def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> dict[str, Box]:
     """Maximize count, then total IoU, then prefer earlier face IDs and boxes."""
     import networkx as nx
 
     if not faces or not boxes:
-        return set()
+        return {}
     # Integer geometry nodes are distinct from string IDs. Charge duplicates in tally.
-    rectangles = [_rectangle(box) for box in sorted(set(boxes))]
+    distinct = sorted(set(boxes))
+    rectangles = [_rectangle(box) for box in distinct]
     graph = nx.Graph(backend="networkx")
     for face in faces:
         l, t, r, b, area = _rectangle(face.box)
@@ -158,12 +160,34 @@ def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> 
             if overlap >= threshold * union:
                 graph.add_edge(face.id, i, iou=overlap / union)
 
-    matched = set()
+    matched = {}
     for nodes in nx.connected_components(graph, backend="networkx"):
         # Independent components keep the exact common denominator local.
         ids = sorted(node for node in nodes if isinstance(node, str))
         columns = sorted(node for node in nodes if isinstance(node, int))
-        component = graph.subgraph(nodes)
+        if len(ids) == 1:
+            face = ids[0]
+            best = min(columns, key=lambda i: (-graph[face][i]["iou"], i))
+            matched[face] = distinct[best]
+            continue
+        if len(columns) == 1:
+            column = columns[0]
+            best = min(ids, key=lambda f: (-graph[f][column]["iou"], f))
+            matched[best] = distinct[column]
+            continue
+
+        # With k vertices on the smaller side, at most k-1 better neighbours
+        # can be occupied. Replacing a lower choice improves IoU or the tie-break.
+        # Bound the denominator inputs and tie digits before integer scaling.
+        smaller = ids if len(ids) <= len(columns) else columns
+        edges = []
+        for node in smaller:
+            neighbours = graph[node]
+            choices = nsmallest(len(smaller), neighbours, key=lambda n: (-neighbours[n]["iou"], n))
+            edges.extend((node, choice) for choice in choices)
+        component = graph.edge_subgraph(edges)
+        ids = [node for node in ids if node in component]
+        columns = [node for node in columns if node in component]
         scale = lcm(*(iou.denominator for _, _, iou in component.edges(data="iou")))
         # One digit per ID encodes its selected box (zero for unmatched).
         # Even the largest combined tie-break is less than one scaled IoU unit.
@@ -178,12 +202,20 @@ def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> 
                 exact = iou.numerator * (scale // iou.denominator)
                 edge["weight"] = exact * unit + digits[column] * place
         pairs = nx.max_weight_matching(component, maxcardinality=True, backend="networkx")
-        matched.update(node for pair in pairs for node in pair if isinstance(node, str))
+        for a, b in pairs:
+            face_id, column = (a, b) if isinstance(a, str) else (b, a)
+            matched[face_id] = distinct[column]
     return matched
 
 
 def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: float) -> DetectionReport:
     """Apply one inclusive confidence cutoff at both IoUs. Count every original."""
+    return detect_with_unmatched(photos, images, cutoff)[0]
+
+
+def detect_with_unmatched(photos: tuple[Photo, ...], images: tuple[ImageResult, ...],
+                          cutoff: float) -> tuple[DetectionReport, dict[str, set[Box]]]:
+    """Keep distinct unmatched primary geometries for index checks outside the report."""
     truth = labels(photos)
     number(cutoff)
     require(unique(tuple(i.photo for i in rows(images, ImageResult))) == {p.id for p in photos})
@@ -197,6 +229,8 @@ def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: f
                     boxes.append(d.box)
         kept[image.photo] = boxes
 
+    unmatched = {}
+
     def tally(threshold: Fraction) -> Counts:
         matched = set()
         fp_by_photo = {}
@@ -205,6 +239,8 @@ def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: f
             hits = _matched(photo.faces, boxes, threshold)
             matched.update(hits)
             fp_by_photo[photo.id] = len(boxes) - len(hits)
+            if threshold == Fraction(1, 2):
+                unmatched[photo.id] = set(boxes).difference(hits.values())
 
         def subgroup(size: str) -> Recall:
             ids = {f.id for _, f in truth.values() if f.size == size}
@@ -217,4 +253,4 @@ def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: f
 
     return DetectionReport(tally(Fraction(1, 2)), tally(Fraction(3, 4)),
                            sum(i.detections is None for i in images),
-                           sum(f.person is None for _, f in truth.values()))
+                           sum(f.person is None for _, f in truth.values())), unmatched
