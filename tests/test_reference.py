@@ -1129,6 +1129,31 @@ def test_unsettled_worker_warning_as_error(monkeypatch, launcher_exited):
     child.stdin.close.assert_not_called()
 
 
+def test_worker_cleanup_warning_does_not_quote_caller_files():
+    """Exercise Python's default stderr formatter outside pytest's warning capture."""
+    script = """
+from unittest.mock import patch
+from gpu_accelerated_face_detection import _assignment_worker as worker
+
+original = BrokenPipeError("private")
+with patch.object(worker.subprocess, "Popen") as launch:
+    launch.return_value.communicate.side_effect = original
+    try:
+        worker._exchange(b"graph", lambda: None)
+    except BrokenPipeError as error:
+        assert error is original
+    else:
+        raise AssertionError("lost transport error")
+    launch.return_value.kill.assert_called_once_with()
+"""
+    with TemporaryDirectory() as directory:
+        Path(directory, "assignment").write_text("private sentinel\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=directory,
+                                capture_output=True, text=True, check=True)
+    assert "RuntimeWarning: Assignment worker cleanup incomplete" in result.stderr
+    assert "private" not in result.stderr
+
+
 def test_worker_preserves_binary64_costs_and_tie_order():
     """A one-ULP difference breaks a tie in only one of two disjoint squares."""
     from gpu_accelerated_face_detection import _association, _assignment_worker
@@ -2776,6 +2801,47 @@ def test_cancel_before_result_publication(monkeypatch, operation):
     result = active.analyze(REQUEST) if operation == "analyze" else active.reembed(reembed_request())
     assert pending and isinstance(result, analysis.AnalysisFailure)
     assert result.status == "cancelled"
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_reembed_cancelled_before_stored_reader(disconnected):
+    """Cancellation precedes every reader callback but follows static validation."""
+    reads = []
+
+    class Records(dict):
+        def __len__(self):
+            reads.append("length")
+            if disconnected:
+                raise FileNotFoundError("private")
+            return super().__len__()
+
+        def __iter__(self):
+            reads.append("keys")
+            return super().__iter__()
+
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    request = reembed_request()
+    stored = replace(request, geometry=Records(request.geometry))
+    cancelled = True
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(Detector(), encoder, check=lambda: cancelled)
+    assert active.reembed(replace(stored, spaces=("unknown",))).status == "invalid-input"
+    result = active.reembed(stored)
+    assert (result.stage, result.status) == ("binding", "cancelled")
+    assert not reads and not encoder.aligned and not hasattr(result, "vectors")
+
+    cancelled = False
+    if disconnected:
+        result = active.reembed(stored)
+        assert (result.status, result.reason) == ("failed", "binding-failed")
+        assert reads == ["length"] and not encoder.aligned
+    else:
+        result = active.reembed(replace(request, geometry=Records({"first": None})))
+        assert result.status == "invalid-input" and not encoder.aligned
+    assert active.reembed(request).status == "ok"
 
 
 def test_reembed_cancellation_during_validation():

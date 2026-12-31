@@ -122,6 +122,7 @@ def _stored(
         or not isinstance(request.geometry, Mapping)
     ):
         raise ValueError
+    check()  # Even length can invoke a lazy geometry reader.
     expected = len(request.geometry)
     result = {}
     for key in request.geometry:

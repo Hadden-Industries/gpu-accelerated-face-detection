@@ -99,8 +99,9 @@ def _exchange(data, check):
             settled = False
         if not settled:
             try:
+                # A relative filename lets the formatter quote a caller's file.
                 warnings.warn_explicit("Assignment worker cleanup incomplete", RuntimeWarning,
-                                       "assignment", 1)
+                                       "<assignment>", 1)
             except BaseException:
                 # Even a raising warning handler is secondary to the original error.
                 pass
