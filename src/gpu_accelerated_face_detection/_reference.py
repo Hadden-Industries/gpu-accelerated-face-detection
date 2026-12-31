@@ -273,14 +273,17 @@ class Reference:
                     source += 1
                     yield from self._pass(image, source, x, y)
 
-    def _pass(self, image: np.ndarray, source: int, dx: int, dy: int) -> Iterator[Detection]:
+    def _pass(
+        self, image: np.ndarray, source: int, dx: int, dy: int, *, long_edge: int | None = None,
+    ) -> Iterator[Detection]:
         """Invert actual rounded detector dimensions separately on each axis."""
         frame_height, frame_width = image.shape[:2]
         if source:
             image = image[dy:dy+1280, dx:dx+1280]
         height, width = image.shape[:2]
         self.check()
-        scale = 1. if source else min(1., self.settings.long_edge / max(width, height))
+        edge = self.settings.long_edge if long_edge is None else long_edge
+        scale = 1. if source else min(1., edge / max(width, height))
         size = max(1, round(width * scale)), max(1, round(height * scale))
         if scale < 1:
             image = _native(cv2.resize, image, size, interpolation=cv2.INTER_AREA)

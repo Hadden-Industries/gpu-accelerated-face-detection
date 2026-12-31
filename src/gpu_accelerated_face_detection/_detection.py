@@ -48,8 +48,17 @@ def associate(
     proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
 ) -> Iterator[Detection]:
     """Resolve ties independently of detector row order and fuse in the caller."""
+    for group in association_groups(proposals, settings, check):
+        yield _merge(group, settings.weighted)
+
+
+def association_groups(
+    proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
+) -> Iterator[list[Detection]]:
+    """Keep pass membership available to local review before fusion discards it."""
     if not settings.tiles:
-        yield from proposals
+        for face in proposals:
+            yield [face]
         return
     faces = sorted(proposals, key=lambda face: (
         face.source, face.box, face.landmarks or (), -face.score, face.intervals,
@@ -58,7 +67,7 @@ def associate(
     if not faces or faces[0].source == faces[-1].source:
         for face in faces:
             check()
-            yield face
+            yield [face]
         return
     # Only proposals from distinct passes can need the optional solvers.
     from ._association import _groups
@@ -66,4 +75,4 @@ def associate(
     groups = _groups(faces, settings, check)
     for anchor in sorted(groups):
         check()
-        yield _merge([faces[index] for index in groups[anchor]], settings.weighted)
+        yield [faces[index] for index in groups[anchor]]

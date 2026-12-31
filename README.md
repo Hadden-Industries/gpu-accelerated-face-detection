@@ -5,6 +5,21 @@ face vectors and proposing groups. An optional CUDA provider checks ranking
 products against the CPU reference. Detection and recognition remain
 disabled. The wheel includes no trained weights or calibrated matching policy.
 
+## Inspect possible duplicates locally
+
+With the reference extra and a trusted, already prepared private `Reference`,
+call `review.inspect_frame(reference, width, height, pixels, small_edge=640)`
+from `gpu_accelerated_face_detection.review`. Keep the flat upright RGB8
+memoryview stable until return. Omit `small_edge` to use only the configured
+passes. No model is located or activated by this helper.
+
+`FrameReview.observations` keeps all associated rows from that run.
+`visible` hides only cross-view candidates confirmed by one fresh aligned
+context detection. Inspect `sources`, `reasons` and the hidden-to-visible
+key mapping `suppressed` to undo or audit a suggestion. Keys are local to
+one run. These experimental suggestions never change session results or
+stored identities. Cancellation and errors raise without a partial result.
+
 ## Run the synthetic checks
 
 Use a fresh Windows x64 CPython 3.15.3 environment. With the verified wheel
