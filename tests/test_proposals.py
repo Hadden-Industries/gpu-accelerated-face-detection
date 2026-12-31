@@ -277,6 +277,22 @@ def test_independent_burst_mean_controls_evidence_cutoff_and_priority():
     assert partition(result) == {tuple("abe"), tuple("cd")}
 
 
+def test_minority_independent_event_keeps_inclusive_cutoff():
+    rows = angles(0, 0, 30, 0, 0)
+    rows["d"] = replace(rows["d"], burst="a")
+    rows["e"] = replace(rows["e"], burst="b")
+    owner = gallery.Constraints(links=(("a", "b"), ("a", "c"), ("d", "e")))
+    sample = request(rows, constraints=owner)
+    # Only c is independent. Both d and e are the x unit vector.
+    expected = struct.unpack("<ff", rows["c"].vectors["x"])[0]
+    accepted = session((("linkage", expected),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(accepted) == {tuple("abcde")}
+    assert accepted.groups[0].scores[0].score == expected
+    above = math.nextafter(expected, math.inf)
+    refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(refused) == {tuple("abc"), tuple("de")}
+
+
 @pytest.mark.parametrize("scores, linked_wins", [((1., .5, .95), False), ((.95, .99, .96), True)])
 def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wins):
     provider = session()
@@ -287,6 +303,53 @@ def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wi
         result = provider.propose(request(rows, constraints=owner))
         winner = (first, second, query) if linked_wins else (other, query)
         assert tuple(sorted(winner)) in partition(result)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("size", [40, 80])
+def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
+    from gpu_accelerated_face_detection import _proposals
+
+    provider = package.open_gallery_reference(
+        profile="f", spaces=(Space(id="x", dimension=3),),
+        policy=Policy(id="p", weights=(("x", 1.),), thresholds=THRESHOLDS),
+    )
+    rows = {}
+    for i in range(size + 2):
+        key = f"{i:03}"
+        angle = math.radians((i - 2) / (size - 1))
+        if tied:
+            radius = math.sqrt(1 - .97**2)
+            vector = (1., 0., 0.) if i < 2 else (
+                .97, radius * math.sin(angle), radius * math.cos(angle),
+            )
+        else:
+            theta = math.radians(i) if i < 2 else math.radians(10) + angle
+            vector = (math.cos(theta), math.sin(theta), 0.)
+        rows[key] = replace(face(key), burst=key if i < 2 else "frames",
+                            vectors={"x": struct.pack("<fff", *vector)})
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    sample = request(rows)
+    result = provider.propose(sample)
+    assert partition(result) == {tuple(rows)}
+    evidence = result.groups[0].scores
+    assert tuple(item.second for item in evidence) == tuple(rows)[1:]
+    anchors = [struct.unpack("<fff", row.vectors["x"]) for row in list(rows.values())[:2]]
+    for item in evidence[1:]:
+        frame = struct.unpack("<fff", rows[item.second].vectors["x"])
+        assert item.score == math.fsum(math.sumprod(a, frame) for a in anchors) / 2
+    forward = calls
+    calls = 0
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
+    assert 0 < max(forward, calls) <= 5 * len(rows)**2
 
 
 @pytest.mark.parametrize("linked, repeated", [(False, False), (True, False), (True, True)])
@@ -325,6 +388,58 @@ def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, link
     assert provider.propose(request({"0": invalid})).status == "invalid-input"
     missing = provider.propose(request({"0": face("0")}))
     assert missing.review == {"0": ("missing-branch",)}
+
+
+def test_uniform_equal_shapes_keep_distinct_close_dots():
+    rows = angles(20, 0, 0)
+    rows["c"] = replace(rows["c"], vectors={"x": struct.pack("<ff", 1., 2**-50)})
+    owner = gallery.Constraints(separations=(("b", "c"),))
+    expected = math.sumprod(*(struct.unpack("<ff", rows[k].vectors["x"]) for k in "ac"))
+    assert expected > struct.unpack("<ff", rows["a"].vectors["x"])[0]
+    result = session().propose(request(rows, constraints=owner))
+    assert partition(result) == {("a", "c"), ("b",)}
+    assert result.groups[0].scores[0].score == expected
+
+
+@pytest.mark.parametrize("bins", [8, 16])
+@pytest.mark.parametrize("shared", [False, True])
+def test_uniform_histogram_work_across_contractions(monkeypatch, bins, shared):
+    from gpu_accelerated_face_detection import _linkage
+
+    rows = {}
+    for size in range(1, bins + 1):
+        for i in range(size):
+            key = f"a{size:02}-{i}"
+            rows[key] = replace(face(key), burst=str(size))
+    owner = gallery.Constraints(links=tuple(("a01-0", key) for key in list(rows)[1:]))
+    outside = tuple(f"b{i:03}" for i in range(len(rows)))
+    for i, key in enumerate(outside):
+        event = str(i + 1) if shared and i < bins else key
+        rows[key] = replace(face(key), burst=event)
+
+    reduce = _linkage._uniform_linkage
+    products = 0
+
+    def count(left, right, dot, check):
+        nonlocal products
+        products += len(left) * len(right)
+        return reduce(left, right, dot, check)
+
+    monkeypatch.setattr(_linkage, "_uniform_linkage", count)
+    sample = request(rows, constraints=owner)
+    provider = session()
+    result = provider.propose(sample)
+    assert partition(result) == {tuple(sorted(rows))}
+    assert [(item.first, item.second, item.score) for item in result.groups[0].scores] == [
+        ("a01-0", key, 1.) for key in outside
+    ]
+    forward = products
+    products = 0
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
+        owner, links=owner.links[::-1],
+    ))) == result
+    # One growing histogram against a single shape, plus singleton edges.
+    assert 0 < max(forward, products) <= len(outside) * (bins + 2)
 
 
 @pytest.mark.parametrize("shared", [False, True])

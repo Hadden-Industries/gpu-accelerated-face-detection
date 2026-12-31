@@ -118,77 +118,160 @@ def _bursts(keys, rows, check):
     return bursts
 
 
-def _mean(bursts, vectors, weights, check):
-    """Average each burst first, then its peers, without normalization.
+class _Means:
+    """Burst means and their unnormalized sum, used only for priority bounds."""
 
-    By bilinearity the dot of two such means includes every strong cross
-    pair, including nonedges, with equal mass per burst pair. Use binary64
-    fsum per coordinate for priority only. Last-bit rounding can differ
-    from averaging dots, so this score never authorizes a merge.
-    """
-    result = {}
-    for branch, _ in weights:
-        means = []
-        for batch in bursts.values():
-            check()
-            means.append(tuple(
-                math.fsum(values) / len(batch)
-                for values in zip(*(vectors[key][branch] for key in batch))
-            ))
-        result[branch] = tuple(math.fsum(values) / len(means) for values in zip(*means))
-    return result
-
-
-def _comparisons(left, right, check, sizes=None):
-    """Keep the full comparison and count shared events on one side at a time.
-
-    Every available orientation must support the join. With no independent
-    event on either side there is no supported comparison. Unknown events
-    have observation-specific keys, so only reliable events can overlap.
-    """
-    if not _has_independent_event(left, right):
-        return
-    # Uniform cores need only the number of bursts of each size. Reuse
-    # the full histograms and discount shared events on just one side.
-    full = sizes or (left.values(), right.values())
-    shared = left.keys() & right.keys()
-    if not shared:
-        yield full
-        return
-    for side, own in enumerate((left, right)):
-        if len(own) == len(shared):
-            continue
-        if sizes:
-            independent = sizes[side].copy()
-            for event in shared:
+    def __init__(self, bursts, vectors, weights, check):
+        self.events = {}
+        self.total = {}
+        self.full = {}
+        for branch, _ in weights:
+            events = self.events[branch] = {}
+            for event, batch in bursts.items():
                 check()
-                size = len(own[event])
-                independent[size] -= 1
-                if not independent[size]:
-                    del independent[size]
+                events[event] = tuple(
+                    math.fsum(values) / len(batch)
+                    for values in zip(*(vectors[key][branch] for key in batch))
+                )
+            total = tuple(map(math.fsum, zip(*events.values())))
+            self.total[branch] = total
+            self.full[branch] = tuple(x / len(events) for x in total)
+
+    def independent(self, shared, count, check):
+        """Bound subtraction error by retaining at least half the events.
+
+        Otherwise summing survivors directly also costs O(len(shared) D).
+        """
+        result = {}
+        for branch, events in self.events.items():
+            terms = []
+            if count >= len(shared):
+                terms.append(self.total[branch])
+                for event in shared:
+                    check()
+                    terms.append(tuple(-x for x in events[event]))
+            else:
+                for event, vector in events.items():
+                    check()
+                    if event not in shared:
+                        terms.append(vector)
+            result[branch] = tuple(math.fsum(values) / count for values in zip(*terms))
+        return result
+
+
+def _shared(left, right, check):
+    if len(left) > len(right):
+        left, right = right, left
+    shared = set()
+    for event in left:
+        check()
+        if event in right:
+            shared.add(event)
+    return shared
+
+
+_FULL = 2  # Neither side drops its shared events.
+
+
+def _estimates(batches, means, weights, check):
+    """Order supported orientations by estimated mean, smallest first."""
+    shared = _shared(*batches, check)
+    estimates = []
+    if shared:
+        for side, own in enumerate(batches):
+            count = len(own) - len(shared)
+            if count:
+                independent = means[side].independent(shared, count, check)
+                estimates.append((_dot(independent, means[1 - side].full, weights), side))
+        if not estimates:
+            return []
+    estimates.append((_dot(means[0].full, means[1].full, weights), _FULL))
+    return sorted(estimates)
+
+
+def _direct_minimum(batches, estimates, guard, score, check):
+    """Only omit a reduction when it cannot lower the direct minimum."""
+    minimum = math.inf
+    for estimate, side in estimates:
+        if estimate - guard > minimum:
+            break
+        if side == _FULL:
+            first, second = batches[0].values(), batches[1].values()
         else:
-            independent = []
-            for event, batch in own.items():
+            other = batches[1 - side]
+            first, second = [], other.values()
+            for event, batch in batches[side].items():
                 check()
-                if event not in shared:
-                    independent.append(batch)
-        yield independent, full[1 - side]
-    yield full
+                if event not in other:
+                    first.append(batch)
+        minimum = min(minimum, _linkage(first, second, score, check))
+    return minimum
 
 
 def _uniform_linkage(left, right, dot, check):
-    """Reproduce both fsum/divide steps for one dot and two size histograms."""
+    """Sum rounded burst-pair means exactly, retaining one-event deductions."""
     numerator, denominator = dot.as_integer_ratio()
     total = Fraction()
+    rows, columns = Counter(), Counter()
     for a, first_count in left.items():
         for b, second_count in right.items():
             check()
             pairs = a * b
-            # Round the exact repeated sum before dividing. Weight each
-            # rounded mean exactly until the outer fsum would round it.
-            mean = (numerator * pairs / denominator) / pairs
-            total += Fraction(mean) * (first_count * second_count)
-    return float(total) / (left.total() * right.total())
+            # Reproduce the inner fsum rounding before division. Delay the
+            # outer rounding until the requested events have been removed.
+            mean = Fraction((numerator * pairs / denominator) / pairs)
+            rows[a] += mean * second_count
+            columns[b] += mean * first_count
+            total += mean * (first_count * second_count)
+    return total, (rows, columns)
+
+
+def _uniform_minimum(left, right, total, deductions, check):
+    """Subtract shared events from just one side per supported orientation."""
+    minimum = float(total) / (len(left) * len(right))
+    shared = _shared(left, right, check)
+    if shared:
+        for own, other, costs in ((left, right, deductions[0]), (right, left, deductions[1])):
+            count = len(own) - len(shared)
+            if count:
+                independent = total
+                for event in shared:
+                    check()
+                    independent -= costs[len(own[event])]
+                minimum = min(minimum, float(independent) / (count * len(other)))
+    return minimum
+
+
+def _score_uniform(contenders, floor, uniform, bursts, score, exact, check):
+    """Group new uniform contenders by direct dot and unordered full shapes.
+
+    Intern each histogram once this round. Keep scalar tokens per edge and
+    expand only one bucket at a time, so a high-degree core never retains
+    copies of its histogram or its per-size deductions across its neighbors.
+    """
+    shapes, tokens, buckets = {}, {}, {}
+    for left, right, upper in contenders:
+        check()
+        if upper < floor or (left, right) in exact or not (uniform[left] and uniform[right]):
+            continue
+        for core in (left, right):
+            if core not in tokens:
+                shape = frozenset(uniform[core].items())
+                tokens[core] = shapes.setdefault(shape, len(shapes))
+        a, b = tokens[left], tokens[right]
+        dot = score(left.clear[0], right.clear[0])
+        buckets.setdefault((dot, min(a, b), max(a, b)), []).append((left, right))
+
+    for (dot, _, _), edges in buckets.items():
+        check()
+        first, second = edges[0]
+        if tokens[first] > tokens[second]:
+            first, second = second, first
+        total, deductions = _uniform_linkage(uniform[first], uniform[second], dot, check)
+        for left, right in edges:
+            check()
+            costs = deductions if tokens[left] <= tokens[right] else deductions[::-1]
+            exact[left, right] = _uniform_minimum(bursts[left], bursts[right], total, costs, check)
 
 
 def _linkage(left, right, score, check):
@@ -212,9 +295,12 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     total dimension D, at most 2N edges are live. Scan those edges at most
     O(N) times and rebuild only merged means. Accepted joins score each
     cross pair directly at most three times. Ordinary work is O(N²D),
-    space O(ND) plus constraints. Overlap or indistinguishable competitors
-    can add direct comparisons when a core changes. Cache only live
-    contenders. The lowest direct mean across supported comparisons sets
+    space O(ND) plus constraints. New bounds scan the smaller event
+    set per edge, at most N events across a merged core's neighbors.
+    Cache only live scalar estimates and scores. Indistinguishable
+    contenders can still require extra direct reductions or a product
+    of distinct size counts per distinct uniform bucket each round.
+    The lowest direct mean across supported comparisons sets
     admission, priority and published evidence, with ID breaking ties.
     """
     # All required branches have been validated. A zero-weight branch
@@ -226,12 +312,13 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             contributing[key] = tuple(vectors[key][branch] for branch, weight in weights if weight)
     bursts = {core: _bursts(core.clear, rows, check) for core in cores}
     edges = _nominate(representatives, rows, bursts, contributing, score, check)
-    means = {core: _mean(batch, vectors, weights, check) for core, batch in bursts.items()}
+    means = {core: _Means(batch, vectors, weights, check) for core, batch in bursts.items()}
     # Each mean performs two fsum/divide steps on vectors with L2 norm
     # <= 1 + 1e-5. Dot products and the nonnegative unit-sum fusion do not
     # amplify that absolute error materially. Allow 64 binary64 steps at
     # unit scale for both paths, including cancellation near a zero cutoff.
     guard = 64 * math.ulp(1.)
+    bounds = {}
     exact = {}
     uniform = {}
     for core in cores:
@@ -248,31 +335,28 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             if (left, right) in exact:
                 upper = lower = exact[left, right]
             else:
-                similarity = _dot(means[left], means[right], weights)
+                if (left, right) not in bounds:
+                    bounds[left, right] = _estimates(
+                        (bursts[left], bursts[right]), (means[left], means[right]), weights, check,
+                    )
+                if not bounds[left, right]:
+                    continue
+                similarity = bounds[left, right][0][0]
                 upper, lower = similarity + guard, similarity - guard
-                # The full mean still bounds the minimum from above. Its
-                # lower bound could wrongly prune an independent competitor.
-                if not bursts[left].keys().isdisjoint(bursts[right].keys()):
-                    lower = -math.inf
             if upper < floor:
                 continue
             contenders.append((left, right, upper))
             floor = max(floor, lower)
+        _score_uniform(contenders, floor, uniform, bursts, score, exact, check)
         best = None
         for left, right, upper in contenders:
             check()
             if upper < floor:
                 continue
             if (left, right) not in exact:
-                if uniform[left] and uniform[right]:
-                    dot = score(left.clear[0], right.clear[0])
-                    sizes = uniform[left], uniform[right]
-                    comparisons = _comparisons(bursts[left], bursts[right], check, sizes)
-                    values = (_uniform_linkage(a, b, dot, check) for a, b in comparisons)
-                else:
-                    comparisons = _comparisons(bursts[left], bursts[right], check)
-                    values = (_linkage(a, b, score, check) for a, b in comparisons)
-                exact[left, right] = min(values, default=-math.inf)
+                exact[left, right] = _direct_minimum(
+                    (bursts[left], bursts[right]), bounds[left, right], guard, score, check,
+                )
             value = exact[left, right]
             order = (-value, left.clear[0], right.clear[0])
             if value >= cutoff and (best is None or order < best):
@@ -284,6 +368,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         left, right = pair
         edges.remove((left, right))
         exact.pop((left, right))
+        del bounds[left, right]
         identical = (
             uniform.pop(right) and uniform[left]
             and contributing[left.clear[0]] == contributing[right.clear[0]]
@@ -295,12 +380,13 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         del bursts[right]
         bursts[left] = _bursts(left.clear, rows, check)
         uniform[left] = Counter(map(len, bursts[left].values())) if identical else None
-        means[left] = _mean(bursts[left], vectors, weights, check)
+        means[left] = _Means(bursts[left], vectors, weights, check)
         updated = set()
         for a, b in edges:
             check()
             if a in (left, right) or b in (left, right):
                 exact.pop((a, b), None)
+                bounds.pop((a, b), None)
                 other = b if a in (left, right) else a
                 # Only compatible edges may contribute to the priority
                 # bound. New conflicts are permanent under contraction.
