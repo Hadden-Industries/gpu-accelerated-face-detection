@@ -336,6 +336,105 @@ def test_cuda_cancellation_after_dispatch_discards_block(torch_stub):
     assert not torch_stub.pending
 
 
+@pytest.mark.parametrize("event_failure", [False, True])
+@pytest.mark.parametrize("dispatch, cleanup, expected", [
+    ("metadata", MemoryError, "rank-failed"),
+    ("metadata", "torch-oom", "rank-failed"),
+    ("metadata", OSError, "rank-failed"),
+    (MemoryError, MemoryError, "rank-failed"),
+    (KeyboardInterrupt, MemoryError, KeyboardInterrupt),
+    (SystemExit, "torch-oom", SystemExit),
+    ("metadata", KeyboardInterrupt, KeyboardInterrupt),
+    (MemoryError, SystemExit, SystemExit),
+    (AsyncCancelledError, MemoryError, "rank-cancelled"),
+    ("metadata", CancelledError, "rank-cancelled"),
+])
+def test_cuda_failed_settlement_ends_call(torch_stub, dispatch, cleanup, expected, event_failure):
+    probes = []
+
+    def cancelled():
+        if torch_stub.widths:
+            probes.append("after dispatch")
+        return False
+
+    active = cuda_session(block_size=2, cancelled=cancelled)
+    torch_stub.widths.clear()
+    stream = torch_stub.cuda.current_stream
+    faults = []
+
+    def damage(result):
+        if len(torch_stub.widths) == 1:
+            if dispatch == "metadata":
+                result.shape = (1,)
+            else:
+                raise dispatch("private")
+
+    def fail():
+        assert torch_stub.pending
+        kind = torch_stub.OutOfMemoryError if cleanup == "torch-oom" else cleanup
+        error = kind(errno.ENOMEM, "private")
+        faults.append(error)
+        raise error
+
+    waits = []
+
+    def wait():
+        waits.append(torch_stub.pending)
+        if event_failure:
+            raise MemoryError("private")
+        torch_stub.pending = False
+
+    captured = SimpleNamespace(synchronize=fail, record_event=lambda: SimpleNamespace(synchronize=wait))
+    torch_stub.damage = damage
+    torch_stub.cuda.current_stream = lambda device: captured
+    if isinstance(expected, str):
+        result = active.rank(request())
+        assert isinstance(result, RankFailure) and result.reason == expected
+        assert "private" not in repr(result)
+        assert faults[0].__traceback__ is None
+    else:
+        with pytest.raises(expected):
+            active.rank(request())
+    assert torch_stub.widths == [2] and len(faults) == 1
+    assert waits == [True] and torch_stub.pending is event_failure and not probes
+
+    # External recovery precedes any new request.
+    stream(("cuda", 0)).synchronize()
+    torch_stub.cuda.current_stream = stream
+    torch_stub.damage = None
+    assert active.rank(request()) == cuda_session().rank(request()) == session().rank(request())
+
+
+@pytest.mark.parametrize("event_error", [KeyboardInterrupt, MemoryError])
+def test_cuda_failed_wait_preserves_history_and_event_interrupt(torch_stub, event_error):
+    active = cuda_session()
+    dispatch = RuntimeError()
+    cleanup = MemoryError()
+    fence = event_error()
+
+    def fail(error):
+        raise error
+
+    try:
+        fail(cleanup)
+    except MemoryError:
+        prior = cleanup.__traceback__
+
+    torch_stub.damage = lambda result: fail(dispatch)
+    torch_stub.cuda.current_stream = lambda device: SimpleNamespace(
+        synchronize=lambda: fail(cleanup),
+        record_event=lambda: SimpleNamespace(synchronize=lambda: fail(fence)),
+    )
+    if event_error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            active.rank(request())
+        assert caught.value is fence
+    else:
+        assert active.rank(request()).reason == "rank-failed"
+        assert dispatch.__traceback__ is fence.__traceback__ is None
+        assert cleanup.__traceback__ is prior
+
+
 @pytest.mark.parametrize("failure", ["dispatch", "metadata", "transfer"])
 def test_cuda_settles_dispatch_on_failure(torch_stub, failure):
     active = cuda_session()

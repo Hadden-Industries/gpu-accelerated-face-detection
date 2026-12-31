@@ -3,6 +3,7 @@
 import os
 import sys
 from asyncio import CancelledError as AsyncCancelledError
+from concurrent.futures import CancelledError
 
 from ._session import _release_tracebacks
 
@@ -22,6 +23,31 @@ def _require_runtime(torch, index):
 def _require_matrix(tensor, torch, device, shape):
     if tensor.device != device or tensor.dtype != torch.float32 or tensor.shape != shape:
         raise RuntimeError
+
+
+def _settle(stream, dispatch):
+    """Only a successful stream wait can leave a dispatch eligible for retry."""
+    try:
+        stream.synchronize()
+    except BaseException as cleanup:
+        last = cleanup
+        try:
+            # One independent fence on the captured stream can still drain
+            # queued work. It cannot turn a failed wait into a retry signal.
+            stream.record_event().synchronize()
+        except (Exception, AsyncCancelledError) as fence:
+            last = fence
+        if not isinstance(cleanup, (Exception, AsyncCancelledError)):
+            raise
+        if not isinstance(dispatch, (Exception, AsyncCancelledError)):
+            _release_tracebacks(last)
+            return  # The caller re-raises the original process interruption.
+        # Keep both failures reachable for a single traceback release at
+        # the outer handler. A second release could erase caller history.
+        if any(isinstance(error, (CancelledError, AsyncCancelledError))
+               for error in (dispatch, cleanup, last)):
+            raise CancelledError from last
+        raise RuntimeError from last
 
 
 def discover(index):
@@ -50,9 +76,9 @@ def discover(index):
                 _require_matrix(result, torch, device, (len(rows), 1))
                 # Finish the blocking copy before handing control to a probe.
                 values = result.tolist()
-            except BaseException:
+            except BaseException as dispatch:
                 # Dispatch can enqueue work even when no result reaches us.
-                stream.synchronize()
+                _settle(stream, dispatch)
                 raise
             # The caller must validate the full column before a retryable probe.
             if len(values) != len(rows) or any(type(value) is not float for (value,) in values):
