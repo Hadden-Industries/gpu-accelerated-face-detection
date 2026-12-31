@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 import gpu_accelerated_face_detection as package
+from gpu_accelerated_face_detection import review
 from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, ReembedRequest, Space
 from gpu_accelerated_face_detection.gallery import (
     Constraints, Coverage, GalleryRow, ObservationPair, PersonConstraint,
@@ -91,6 +92,62 @@ def request(**changes):
             "q": row("A", 1), "c1": row("C", .92), "b1": row("B", .94),
         },
     ) | changes))
+
+
+def test_review_score_bands_use_unrounded_boundaries():
+    for boundary, below, at in ((.50, "possible", "first"), (.40, "expanded", "possible")):
+        assert review.band_for_score(math.nextafter(boundary, -math.inf)) == below
+        assert review.band_for_score(boundary) == at
+        assert review.band_for_score(math.nextafter(boundary, math.inf)) == at
+    assert review.band_for_score(math.nextafter(1., math.inf)) == "first"
+    assert review.band_for_score(0) == "expanded"
+    for invalid in (math.inf, -math.inf, math.nan, True, ".50", None, 10**400):
+        with pytest.raises(ValueError):
+            review.band_for_score(invalid)
+
+
+def test_review_ranking_keeps_reduced_photo_order_support_and_binding():
+    ranking = session(block_size=1).rank(request(limit=5, rows={
+        "self": row("A", 1), "best": row("B", .99), "other": row("B", .45),
+        "c2": row("C", .50), "d": row("D", .50), "c1": row("C", .50),
+        "c3": row("C", .20), "negative": row("E", -.25),
+        "unsure": replace(row("F", .90), tier="uncertain"),
+    }, constraints=Constraints(separations=(ObservationPair(first="q", second="best"),))))
+    assert isinstance(ranking, Ranking)
+    assert ranking.coverage == Coverage(total=9, excluded=2, ineligible=1, scored=6, passing=6, photos=4)
+    assert ranking.ineligible == {"unsure": "uncertain"}
+    page = review.present_ranking(ranking)
+    assert isinstance(page, review.RankingReview)
+    assert page.ranking is ranking
+    assert [hit.photo for hit in page.first] == ["C", "D"]
+    assert [match.observation for match in page.first[0].matches] == ["c1", "c2", "c3"]
+    assert [hit.photo for hit in page.possible] == ["B"]
+    assert [match.observation for match in page.possible[0].matches] == ["other"]
+    assert [hit.photo for hit in page.expanded] == ["E"]
+    assert page.expanded[0].score == -.25
+    hits = page.first + page.possible + page.expanded
+    assert all(a is b for a, b in zip(hits, ranking.hits, strict=True))
+    assert "score" not in repr(page)
+    with pytest.raises(AttributeError):
+        page.first = ()
+
+
+def test_review_ranking_respects_page_cutoff_empty_and_failure():
+    rows = {"b": row("B", .70), "c": row("C", .45), "d": row("D", .20)}
+    active = session()
+    middle = review.present_ranking(active.rank(request(rows=rows, offset=1, limit=1)))
+    assert middle.first == middle.expanded == ()
+    assert [hit.photo for hit in middle.possible] == ["C"]
+    assert middle.ranking.coverage.photos == 3
+    filtered = session(policy=replace(POLICY, thresholds=(("cutoff", .50),)))
+    top = review.present_ranking(filtered.rank(request(rows=rows)))
+    assert [hit.photo for hit in top.first] == ["B"]
+    assert top.possible == top.expanded == ()
+    empty = review.present_ranking(active.rank(request(rows={})))
+    assert empty.first == empty.possible == empty.expanded == ()
+    failure = active.rank(request(profile="wrong"))
+    assert isinstance(failure, RankFailure)
+    assert review.present_ranking(failure) is failure
 
 
 def cuda_session(**options):

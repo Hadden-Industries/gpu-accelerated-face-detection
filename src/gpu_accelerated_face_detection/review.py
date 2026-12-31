@@ -1,4 +1,4 @@
-"""Frame-local duplicate suggestions and exploratory reference quality cues."""
+"""Local duplicate suggestions, quality cautions and exploratory retrieval views."""
 
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Mapping
@@ -7,11 +7,13 @@ from dataclasses import dataclass, replace
 from math import ceil, floor
 from sys import maxsize
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from ._detection import _merge, association_groups
+from ._profile import _finite
 from ._session import _observations, _pixels, _release_tracebacks, _resource_kind, _validate_measurements
 from .analysis import AnalyzeRequest, Observation, QualityCues
+from .gallery import PhotoHit, RankFailure, Ranking
 
 if TYPE_CHECKING:
     from ._reference import Reference
@@ -84,6 +86,50 @@ def assess_quality(observation: Observation) -> QualityAssessment:
     if observation.score < .80:
         flags.append("weak-detection")
     return QualityAssessment(side, observation.score, cues, tuple(flags))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RankingReview:
+    """Original page and ordered sections sharing its complete photo hits."""
+
+    ranking: Ranking
+    first: tuple[PhotoHit, ...]
+    possible: tuple[PhotoHit, ...]
+    expanded: tuple[PhotoHit, ...]
+
+
+def band_for_score(score: float) -> Literal["first", "possible", "expanded"]:
+    """Choose a review section from an unrounded SFace reference dot product.
+
+    Require a finite float or int representable as a finite float. Raise
+    ValueError otherwise. Sections imply neither probability nor identity.
+    """
+    try:
+        if not _finite(score):
+            raise ValueError
+    except OverflowError:
+        raise ValueError from None
+    if score >= .50:
+        return "first"
+    if score >= .40:
+        return "possible"
+    return "expanded"
+
+
+def present_ranking(ranking: Ranking | RankFailure) -> RankingReview | RankFailure:
+    """Partition one trusted SFace reference page or return its failure unchanged.
+
+    Each photo's best remaining score determines its section. Keep every
+    supporting face with that photo. Never backfill from other pages or
+    recover faces already excluded by the ranking policy.
+    """
+    if isinstance(ranking, RankFailure):
+        return ranking
+    sections: dict[str, list[PhotoHit]] = {"first": [], "possible": [], "expanded": []}
+    for hit in ranking.hits:
+        sections[band_for_score(hit.score)].append(hit)
+    return RankingReview(ranking, tuple(sections["first"]), tuple(sections["possible"]),
+                         tuple(sections["expanded"]))
 
 
 def _passes(reference, image, small_edge):

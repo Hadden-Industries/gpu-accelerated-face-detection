@@ -20,6 +20,8 @@ key mapping `suppressed` to undo or audit a suggestion. Keys are local to
 one run. These experimental suggestions never change session results or
 stored identities. Cancellation and errors raise without a partial result.
 
+### Quality cautions
+
 For a `FrameReview` named `frame`, inspect every detection, including hidden ones.
 
 ```python
@@ -36,6 +38,31 @@ eye separation below 32 px, absolute eye-line roll above 15°, mean luma outside
 112×112 SFace reference crop. A score below 0.80 separately flags weak detection.
 Roll is only a proxy. Other pose and occlusion remain unknown. These flags
 never exclude detections, change tiers, rank matches or establish identity.
+
+## Review ranked photos
+
+For SFace reference scores, use a session policy without a `cutoff` to keep
+lower scores available. With a matching request, inspect one page at a time.
+
+```python
+from gpu_accelerated_face_detection import review
+
+page = review.present_ranking(session.rank(request))
+if isinstance(page, review.RankingReview):
+    start_here = page.first
+    more = page.possible
+    show_all_remaining = page.expanded
+```
+
+`review.band_for_score` uses each photo's best remaining unrounded dot product.
+First starts at 0.50, possible runs from 0.40 up to 0.50 exclusive, and expanded
+includes everything lower. These exploratory sections give no probability
+or automatic identity assignment. [Quality cautions](#quality-cautions) are
+independent of these sections and eligibility tiers.
+
+Each section keeps page order and all supporting faces. The original
+`page.ranking` retains coverage and revision. No section fills from another
+page or restores filtered hits. A `RankFailure` passes through unchanged.
 
 ## Run the synthetic checks
 
