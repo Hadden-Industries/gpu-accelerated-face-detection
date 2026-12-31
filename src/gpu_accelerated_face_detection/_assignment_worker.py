@@ -15,15 +15,21 @@ import subprocess
 import sys
 import warnings
 
-from ._session import _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit, _resource_kind
+from ._session import (
+    _LaunchResourceLimit, _SolverLimit, _WorkerResourceLimit, _dependency_kind, _resource_kind,
+)
 
 
 _INDEX = struct.Struct("<Q")
 _ROW = struct.Struct("<QQ")
 _EDGE = struct.Struct("<Qd")
 _RESOURCE_REPLIES = {"memory": b"M", "unspecified": b"R"}
+_DEPENDENCY_REPLIES = {"runtime": b"I", "dependency": b"D"}
 # Application-specific Windows statuses, separate from ordinary exits and NTSTATUS.
-_DELIVERY_EXITS = {b"M": 0x2047464D, b"R": 0x20474652, b"L": 0x2047464C, b"F": 0x20474646}
+_DELIVERY_EXITS = {
+    b"M": 0x2047464D, b"R": 0x20474652, b"L": 0x2047464C, b"F": 0x20474646,
+    b"I": 0x20474649, b"D": 0x20474644,
+}
 _EXIT_REPLIES = {code: reply for reply, code in _DELIVERY_EXITS.items()}
 
 
@@ -108,6 +114,12 @@ def _exchange(data, check):
         # NTSTATUS values, never ordinary exit codes as Win32 errors.
         status = child.returncode & 0xFFFFFFFF
         if status in (
+            0xC0000135,  # STATUS_DLL_NOT_FOUND
+            0xC0000138,  # STATUS_ORDINAL_NOT_FOUND
+            0xC0000139,  # STATUS_ENTRYPOINT_NOT_FOUND
+        ):
+            return b"D"
+        if status in (
             0xC0000044,  # STATUS_QUOTA_EXCEEDED
             0xC000009A,  # STATUS_INSUFFICIENT_RESOURCES
         ):
@@ -135,6 +147,10 @@ def solve(sources, matches, check):
         raise MemoryError
     if output == b"R":
         raise _WorkerResourceLimit
+    if output == b"I":
+        raise ImportError
+    if output == b"D":
+        raise FileNotFoundError
     if len(output) != len(sources) * _INDEX.size:
         raise ValueError
     groups = {}
@@ -191,10 +207,9 @@ if __name__ == "__main__":
         reply = _run(sys.stdin.buffer)
     except _SolverLimit:
         reply = b"L"
-    except (MemoryError, OSError) as error:
-        reply = _RESOURCE_REPLIES.get(_resource_kind(error), b"F")
-    except Exception:
-        reply = b"F"
+    except Exception as error:
+        reply = (_RESOURCE_REPLIES.get(_resource_kind(error))
+                 or _DEPENDENCY_REPLIES.get(_dependency_kind(error), b"F"))
     try:
         stream = sys.stdout.buffer
         if stream.write(reply) != len(reply):

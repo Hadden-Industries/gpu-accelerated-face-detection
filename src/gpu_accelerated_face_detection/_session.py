@@ -238,6 +238,18 @@ def _resource_kind(error: BaseException) -> Literal["memory", "unspecified"] | N
     return None
 
 
+def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] | None:
+    """Distinguish missing imports from missing files or native symbols after resource checks."""
+    if isinstance(error, ImportError):
+        return "runtime"
+    if isinstance(error, FileNotFoundError):
+        return "dependency"
+    if isinstance(error, OSError) and getattr(error, "winerror", None) in (126, 127):
+        # ERROR_MOD_NOT_FOUND and ERROR_PROC_NOT_FOUND can be plain OSError.
+        return "dependency"
+    return None
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage,
 ) -> tuple[FailureStatus, str]:
@@ -255,9 +267,10 @@ def _failure(
         return "resource-limit", f"{stage}-memory"
     if resource == "unspecified":
         return "resource-limit", f"{stage}-parent-resource"
-    if isinstance(error, ImportError):
+    dependency = _dependency_kind(error)
+    if dependency == "runtime":
         return "unavailable", "runtime-unavailable"
-    if isinstance(error, FileNotFoundError):
+    if dependency == "dependency":
         # A missing file after byte verification can be a provider DLL.
         return "unavailable", "assets-unavailable" if stage == "assets" else "dependency-unavailable"
     if isinstance(error, (ValueError, TypeError, OverflowError)):

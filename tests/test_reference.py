@@ -1142,6 +1142,8 @@ def test_invalid_worker_reply_is_atomic(monkeypatch, reply, status, reason):
     (OSError(0, "private", None, 1816), "resource-limit", "analysis-launch-resource"),
     (OSError(0, "private", None, 1450), "resource-limit", "analysis-launch-resource"),
     (OSError(0, "private", None, 2), "unavailable", "dependency-unavailable"),
+    (OSError(0, "private", None, 126), "unavailable", "dependency-unavailable"),
+    (OSError(0, "private", None, 127), "unavailable", "dependency-unavailable"),
     (OSError(0, "private", None, 5), "failed", "analysis-failed"),
 ])
 def test_assignment_launch_failure(monkeypatch, error, status, reason):
@@ -1164,14 +1166,25 @@ def test_assignment_launch_failure(monkeypatch, error, status, reason):
     ("import", 1450, "resource-limit", "analysis-worker-resource"),
     ("partition", 1450, "resource-limit", "analysis-worker-resource"),
     ("import", 5, "failed", "analysis-failed"),
+    ("partition", 1117, "failed", "analysis-failed"),
+    ("import", "module", "unavailable", "runtime-unavailable"),
+    ("partition", "module", "unavailable", "runtime-unavailable"),
+    ("import", "file", "unavailable", "dependency-unavailable"),
+    ("partition", "file", "unavailable", "dependency-unavailable"),
+    ("import", 126, "unavailable", "dependency-unavailable"),
+    ("partition", 127, "unavailable", "dependency-unavailable"),
 ])
-def test_assignment_worker_os_error(monkeypatch, phase, code, status, reason):
-    """Inject native errors inside the isolated worker without exhausting memory."""
+def test_assignment_worker_failure(monkeypatch, phase, code, status, reason):
+    """Interrupt SciPy import or the solve inside the isolated worker."""
     launch = subprocess.Popen
     script = f"""
 import errno, runpy, sys
 def refuse(*args):
     code = {code!r}
+    if code == "module":
+        raise ImportError("private")
+    if code == "file":
+        raise FileNotFoundError("private")
     if code is None:
         raise OSError(errno.ENFILE, "private")
     raise OSError(0, "private", None, code)
@@ -1193,8 +1206,16 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     monkeypatch.setattr(subprocess, "Popen", inject)
     result, encoder = three_pass([shifted(1052), shifted(1062)] * 2,
                                  [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
-    assert (result.status, result.reason) == (status, reason)
-    assert not hasattr(result, "observations") and not encoder.aligned
+    assert result == analysis.AnalysisFailure(
+        operation="analyze", token=REQUEST.token, profile=REQUEST.profile, photo=REQUEST.photo,
+        stage="analysis", status=status, reason=reason,
+    )
+    assert "private" not in repr(result) and not encoder.aligned
+    if phase == "import" and code == "module":
+        monkeypatch.setattr(subprocess, "Popen", launch)
+        retry, _ = three_pass([shifted(1052), shifted(1062)] * 2,
+                              [shifted(23), shifted(38)] * 2, True, offsets=(0, 0))
+        assert retry.status == "ok" and len(retry.observations) == 4
 
 
 @pytest.mark.parametrize("phase,prior,code,exit_code,reason", [
@@ -1204,10 +1225,13 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     ("flush", None, 635, 0x2047464D, "analysis-memory"),
     ("short", None, None, 0x20474646, "analysis-failed"),
     ("flush", None, 5, 0x20474646, "analysis-failed"),
+    ("write", None, 2, 0x20474646, "analysis-failed"),
     ("write", "M", 1816, 0x2047464D, "analysis-memory"),
     ("flush", "R", 635, 0x20474652, "analysis-worker-resource"),
     ("write", "L", 635, 0x2047464C, "analysis-solver-limit"),
     ("flush", "F", 635, 0x20474646, "analysis-failed"),
+    ("write", "I", 1816, 0x20474649, "runtime-unavailable"),
+    ("flush", "D", 635, 0x20474644, "dependency-unavailable"),
     ("success", None, None, 0, None),
 ])
 def test_assignment_reply_delivery(monkeypatch, phase, prior, code, exit_code, reason):
@@ -1219,7 +1243,8 @@ phase, prior, code = {phase!r}, {prior!r}, {code!r}
 if prior:
     def refuse(*args):
         raise dict(M=MemoryError(), R=OSError(0, "private", None, 1816),
-                   L=_session._SolverLimit(), F=ValueError())[prior]
+                   L=_session._SolverLimit(), F=ValueError(),
+                   I=ModuleNotFoundError("private"), D=FileNotFoundError("private"))[prior]
     _association._partition = refuse
 out = sys.stdout
 def fail():
@@ -1269,7 +1294,9 @@ runpy.run_module(sys.argv[1], run_name="__main__")
         assert sorted(face.box[0] for face in result.observations.values()) == [1049.5, 1049.5, 1060, 1060]
     else:
         status = "failed" if reason == "analysis-failed" else "resource-limit"
-        assert (result.status, result.reason) == (status, reason)
+        if reason.endswith("-unavailable"):
+            status = "unavailable"
+        assert (result.stage, result.status, result.reason) == ("analysis", status, reason)
         assert "private" not in repr(result) and not hasattr(result, "observations") and not encoder.aligned
     assert child.returncode == exit_code
 
@@ -1280,7 +1307,12 @@ runpy.run_module(sys.argv[1], run_name="__main__")
     )),
     (0xC000009A, "resource-limit", "analysis-worker-resource"),
     (0xC0000044, "resource-limit", "analysis-worker-resource"),
-    *((code, "failed", "analysis-failed") for code in (4, 8, 14, 120, 635, 1816, 0x20474650, 0xC0000005)),
+    *((code, "unavailable", "dependency-unavailable") for code in (
+        0xC0000135, 0xC0000138, 0xC0000139, 0xC0000139 - 2**32,
+    )),
+    *((code, "failed", "analysis-failed") for code in (
+        4, 8, 14, 120, 126, 127, 635, 1816, 0x20474650, 0xC0000005,
+    )),
 ])
 def test_assignment_loader_exit(monkeypatch, code, status, reason):
     """A loader can terminate before Python can send any reply."""
@@ -2204,6 +2236,8 @@ def test_verified_reference_load_failure_disables_both_operations(code, status, 
     (1450, "resource-limit", "parent-resource"),
     (5, "failed", "failed"),
     (2, "unavailable", None),
+    (126, "unavailable", None),
+    (127, "unavailable", None),
 ])
 def test_parent_os_failure(stage, code, status, suffix):
     """Both operations share verified setup, bounded failures and pixel lifetime."""
@@ -2214,7 +2248,7 @@ def test_parent_os_failure(stage, code, status, suffix):
             raise OSError(errno.ENOMEM, "private path")
         error = OSError(0, "private path", None, code)
         # A conflicting translation must never override the original Windows error.
-        error.errno = errno.ENOMEM if code in (4, 1450, 1816, 5, 2) else errno.EINVAL
+        error.errno = errno.ENOMEM if code in (4, 1450, 1816, 5, 2, 126, 127) else errno.EINVAL
         if stage == "analysis" and code in (5, 14):
             error.errno = errno.EMFILE
         raise error
