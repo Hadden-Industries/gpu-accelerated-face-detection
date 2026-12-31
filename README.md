@@ -11,18 +11,18 @@ With the reference extra and a trusted, already prepared private `Reference`,
 call `review.inspect_frame(reference, width, height, pixels, small_edge=640)`
 from `gpu_accelerated_face_detection.review`. Keep the flat upright RGB8
 memoryview stable until return. Omit `small_edge` to use only the configured
-passes. No model is located or activated by this helper.
+passes. By default no additional models are loaded and `validation` is empty.
 
 `FrameReview.observations` keeps every original row, including its vectors
 and missing evidence. Use `visible` for the suggested display. Each hidden
 key in `suppressed` maps directly to its visible representative. Look up
 the original passes in `sources`.
 
-All published boxes participate, including rows from the same pass.
+All boxes except validation rejections participate, including rows from the same pass.
 In descending detector score order, each unclaimed row takes only
 unclaimed boxes overlapping it by **more than 70% of the smaller area**
 in upright frame coordinates. Exactly 70% stays separate. There is no
-extra crop or landmark check. A claimed neighbour cannot extend the group.
+extra crop or landmark check during suppression. A claimed neighbour cannot extend the group.
 
 After membership is fixed, the highest-scoring original with a vector
 represents the group. If none has a vector, the leader remains visible.
@@ -36,6 +36,36 @@ and earlier separations stay unchanged. Keep using the returned view.
 These experimental suggestions can hide distinct faces. They never
 change session results or stored identities. Cancellation and errors
 raise without a partial result.
+
+### Optional face presence check
+
+For a local CPU trial with separately authorized checkpoint bytes, use
+
+```python
+models = review.ValidationModels(mesh=mesh_bytes, blaze=blaze_bytes)
+frame = review.inspect_frame(reference, width, height, pixels, validation=models)
+```
+
+Both buffers must match the [MediaPipe v0.10.21 pins](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/third_party/external_files.bzl#L312-L344)
+for `face_landmark.tflite` and `face_detection_short_range.tflite` respectively.
+The helper checks both lengths and SHA-256 digests before loading either network
+into OpenCV DNN once per call, even when no faces are found. It accepts no paths,
+downloads nothing and leaves session capabilities unchanged. A bad asset or
+malformed network output aborts the call.
+
+After association and before SFace, each upright box gets a `frame.validation`
+entry. A mesh presence logit of at least −2 on a 1.5× square crop gives
+`retained`. Otherwise BlazeFace checks 1.5× and then 2× crops. A score of
+at least 0.6 with centre offset at most 35% on each axis and both dimensions
+between 35% and 165% of the original longer side also gives `retained`.
+Unsupported boxes with a short side below 256 pixels are `inconclusive` to
+reduce missed small faces. Both outcomes proceed to ordinary SFace processing.
+
+Larger unsupported boxes are `rejected`. They keep their original keys, geometry,
+scores and sources with unavailable embeddings and no quality cues. They never
+enter recognition or duplicate suppression, and `keep_separate` cannot reveal
+them. Inspect `observations` to audit possible misses. These thresholds are
+experimental choices with no general accuracy guarantee.
 
 ### Quality cautions
 

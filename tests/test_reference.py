@@ -127,6 +127,174 @@ def review_reference(detector, check=lambda: None):
                    minimum_iou=.7, point_tolerance=.08)._reference
 
 
+@pytest.fixture
+def presence(monkeypatch):
+    """Run real preprocessing with scripted outputs and synthetic checkpoint bytes."""
+    from hashlib import sha256
+    from gpu_accelerated_face_detection import review
+
+    models = review.ValidationModels(mesh=bytes(1242398), blaze=bytes(229714))
+    monkeypatch.setattr(review, "_MESH_SHA256", sha256(models.mesh).hexdigest())
+    monkeypatch.setattr(review, "_BLAZE_SHA256", sha256(models.blaze).hexdigest())
+    loaded, blobs, outputs = [], [], []
+
+    class Net:
+        def setPreferableBackend(self, backend):
+            self.backend = backend
+
+        def setPreferableTarget(self, target):
+            self.target = target
+
+        def setInput(self, blob):
+            assert self.backend == cv2.dnn.DNN_BACKEND_OPENCV
+            assert self.target == cv2.dnn.DNN_TARGET_CPU
+            blobs.append(blob)
+
+        def forward(self, names):
+            assert names == self.names
+            return outputs.pop(0)
+
+    def load(buffer):
+        assert buffer.dtype == np.uint8
+        loaded.append(buffer.base)
+        net = Net()
+        net.names = (("conv2d_21", "conv2d_31") if buffer.base is models.mesh
+                     else ("regressors", "classificators"))
+        return net
+
+    monkeypatch.setattr(cv2.dnn, "readNetFromTFLite", load)
+    return models, loaded, blobs, outputs
+
+
+def mesh_result(logit):
+    return np.zeros((1, 1404, 1, 1), np.float32), np.full((1, 1, 1, 1), logit, np.float32)
+
+
+def blaze_result(index=0, xy=(0, 0), size=(40, 40), logit=0):
+    coords = np.zeros((1, 896, 16), np.float32)
+    scores = np.zeros((1, 896, 1), np.float32)
+    coords[0, index, :4] = *xy, *size
+    scores[0, index] = logit
+    return coords, scores
+
+
+def test_presence_checks_both_assets_before_loading_or_detecting(presence):
+    from gpu_accelerated_face_detection import review
+
+    models, loaded, _, _ = presence
+    detector = Detector([])
+    reference = review_reference(detector)
+    for bad in (False, replace(models, mesh=bytearray(models.mesh)), replace(models, blaze=b""),
+                replace(models, mesh=b"x"+models.mesh[1:]), replace(models, blaze=b"x"+models.blaze[1:])):
+        with pytest.raises(ValueError):
+            review.inspect_frame(reference, 120, 112, memoryview(REQUEST.rgb), validation=bad)
+    assert not loaded and not detector.calls
+    result = review.inspect_frame(reference, 120, 112, memoryview(REQUEST.rgb), validation=models)
+    assert loaded == [models.mesh, models.blaze] and result.validation == {}
+
+
+def test_presence_rejected_bridge_never_aligns_or_claims_neighbours(presence):
+    from gpu_accelerated_face_detection import review
+
+    models, loaded, blobs, outputs = presence
+    rows = [review_row(x, side=256, score=score) for x, score in
+            ((440, .9), (450, .8), (500, .99), (560, .85))]
+    baseline = review_single_pass(*rows)
+    assert len(baseline.visible) == 1 and not baseline.validation
+    encoder = Encoder(*([[1, 0]]*6))
+    reference = session(Detector(rows), encoder, tiles=False)._reference
+    outputs.extend([mesh_result(-2), mesh_result(-2), mesh_result(-3), blaze_result(),
+                    blaze_result(), mesh_result(-2)])
+    result = review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    assert loaded == [models.mesh, models.blaze] and len(blobs) == 6
+    assert len(encoder.edges) == 6 and [row[0] for _, row in encoder.aligned] == [312, 322, 432]
+    assert result.validation == {"0": "retained", "1": "retained", "2": "rejected", "3": "retained"}
+    assert result.sources == baseline.sources
+    assert result.observations["2"] == replace(baseline.observations["2"], tier="unusable",
+                                               vectors={}, cues=None, missing={"xy": "unavailable"})
+    assert result.suppressed == {"1": "0"} and list(result.visible) == ["0", "3"]
+    revised = result.keep_separate("0", "1").keep_separate("0", "2")
+    assert list(revised.visible) == ["0", "1", "3"] and revised.validation == result.validation
+    with pytest.raises(TypeError):
+        revised.validation["2"] = "retained"
+
+
+@pytest.mark.parametrize("side,index,xy,size,logit,expected", [
+    # Last repeat of stride-8 cell (1, 2) and stride-16 cell (2, 1).
+    (256, 67, (52, 44), (30, 140), .406, "retained"),
+    (256, 577, (24, 40), (30, 140), .406, "retained"),
+    (256, 577, (54, 40), (30, 140), .406, "rejected"),
+    (256, 577, (24, 40), (29, 140), .406, "rejected"),
+    (256, 577, (24, 40), (30, 141), .406, "rejected"),
+    (256, 577, (24, 40), (30, 140), .405, "rejected"),
+    (255, 577, (24, 40), (30, 140), .405, "inconclusive"),
+])
+def test_presence_blaze_support(side, index, xy, size, logit, expected, presence):
+    from gpu_accelerated_face_detection import review
+
+    models, _, blobs, outputs = presence
+    outputs.extend([mesh_result(-2.001), blaze_result(index, xy, size, logit), blaze_result()])
+    reference = review_reference(Detector([review_row(side=side)]))
+    result = review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    assert result.validation == {"0": expected}
+    assert bool(result.observations["0"].vectors) == (expected != "rejected")
+    assert len(blobs) == (2 if expected == "retained" else 3)
+
+
+def test_presence_short_side_uses_exact_published_edges(presence):
+    from gpu_accelerated_face_detection import review
+
+    models, _, _, outputs = presence
+    outputs.extend([mesh_result(-3), blaze_result(), blaze_result()]*2)
+    first = review_row(128, side=256)
+    second = first.copy()
+    second[0] = 2.**-60
+    reference = session(Detector([first, second]), Encoder([1, 0], [1, 0]), tiles=False)._reference
+    result = review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    assert result.observations["1"].box == (2.**-60, 172, 256, 428)
+    assert result.validation == {"0": "rejected", "1": "inconclusive"}
+
+
+def test_presence_upright_crop_scales_channels_and_second_chance(presence):
+    from gpu_accelerated_face_detection import review
+
+    models, _, blobs, outputs = presence
+    outputs.extend([mesh_result(-3), blaze_result(), blaze_result(0, (60, 60), (23, 105), 1)])
+    reference = review_reference(Detector([review_row(200, 300, 256)]))
+    rgb = np.zeros((800, 1280, 3), np.uint8)
+    rgb[:, :, 0] = 255
+    rgb[108:110, 8:10, 1] = 255
+    rgb[45, 0, 2] = rgb[46, 0, 2] = 255
+    result = review.inspect_frame(reference, 1280, 800, memoryview(rgb.reshape(-1)), validation=models)
+    assert result.validation == {"0": "retained"}
+    assert [b.shape for b in blobs] == [(1, 3, n, n) for n in (192, 128, 128)]
+    assert [b[0, :, 0, 0].tolist() for b in blobs] == [[1, 1, 0], [1, 1, -1], [1, -1, 1]]
+
+
+@pytest.mark.parametrize("fault", ["shape", "nan", "dtype", "cancel"])
+def test_presence_aborts_before_recognition(presence, fault):
+    from gpu_accelerated_face_detection import review
+
+    models, _, blobs, outputs = presence
+    mesh, blaze = mesh_result(-3), blaze_result()
+    if fault == "shape":
+        mesh = mesh[0].reshape(1, -1), mesh[1]
+    elif fault == "nan":
+        blaze[0][0, 895, 15] = np.nan
+    elif fault == "dtype":
+        blaze = blaze[0], blaze[1].astype(np.float64)
+    outputs.extend([mesh, blaze])
+
+    def check():
+        if fault == "cancel" and len(outputs) == 1:
+            raise CancelledError
+
+    reference = review_reference(Detector([review_row()]), check)
+    with pytest.raises(CancelledError if fault == "cancel" else ValueError):
+        review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    assert not reference.encoder.aligned and len(blobs) == (1 if fault in ("shape", "cancel") else 2)
+
+
 def quality_face(**changes):
     cues = analysis.QualityCues(eye_distance=32, roll_degrees=-15, mean_luma=50, laplacian_variance=80)
     return replace(analysis.Observation(

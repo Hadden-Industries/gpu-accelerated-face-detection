@@ -3,8 +3,9 @@
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Mapping
 from concurrent.futures import CancelledError
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from hashlib import sha256
 from itertools import zip_longest
 from sys import maxsize
 from types import MappingProxyType
@@ -20,10 +21,32 @@ if TYPE_CHECKING:
     from ._reference import Reference
 
 
+_MESH_SHA256 = "1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814"
+_BLAZE_SHA256 = "bbff11cebd1eb27a1e004cae0b0e63ec8c551cbf34a4451148b4908b8db3eca8"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ValidationModels:
+    """Caller-supplied MediaPipe face landmark and short-range detection TFLite bytes."""
+
+    mesh: bytes = field(repr=False)
+    blaze: bytes = field(repr=False)
+
+    def _verified_bytes(self) -> tuple[bytes, bytes]:
+        """Return exactly the pair checked before importing the optional provider."""
+        mesh, blaze = self.mesh, self.blaze
+        if (type(mesh) is not bytes or len(mesh) != 1242398 or sha256(mesh).hexdigest() != _MESH_SHA256
+                or type(blaze) is not bytes or len(blaze) != 229714 or sha256(blaze).hexdigest() != _BLAZE_SHA256):
+            raise ValueError
+        return mesh, blaze
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class FrameReview:
     """Keep every original result and its raw pass IDs, even when hidden.
 
+    Validation is empty unless requested. Rejected keys remain in observations
+    and sources but never enter recognition, suppression or the visible view.
     Suppressed keys map directly to visible representatives in this frame.
     Reasons describe overlap with the original group leader, which may
     differ from the visible representative when that leader has no vector.
@@ -35,6 +58,8 @@ class FrameReview:
     visible: Mapping[str, Observation]
     suppressed: Mapping[str, str]
     reasons: Mapping[str, str]
+    validation: Mapping[str, Literal["retained", "inconclusive", "rejected"]] = field(
+        default_factory=lambda: MappingProxyType({}))
 
     def keep_separate(self, first: str, second: str) -> "FrameReview":
         """Reveal a shared group in full, preserving all other display decisions.
@@ -48,15 +73,16 @@ class FrameReview:
         if representative != self.suppressed.get(second, second):
             return replace(self)
         remaining = {key: value for key, value in self.suppressed.items() if value != representative}
-        return _display(self.observations, self.sources, remaining)
+        return _display(self.observations, self.sources, remaining, self.validation)
 
 
-def _display(original, sources, suppressed):
+def _display(original, sources, suppressed, validation):
     """Build read-only views from direct links, keeping original order and evidence."""
-    visible = {key: face for key, face in original.items() if key not in suppressed}
+    visible = {key: face for key, face in original.items()
+               if key not in suppressed and validation.get(key) != "rejected"}
     reasons = dict.fromkeys(suppressed, "greedy-overlap-over-70-percent-of-smaller-box")
     return FrameReview(original, sources, MappingProxyType(visible),
-                       MappingProxyType(suppressed), MappingProxyType(reasons))
+                       MappingProxyType(suppressed), MappingProxyType(reasons), validation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,17 +270,20 @@ def _suppressed(original, check):
 
 def inspect_frame(
     reference: Reference, width: int, height: int, pixels: memoryview, *, small_edge: int | None = None,
+    validation: ValidationModels | None = None,
 ) -> FrameReview:
     """Borrow flat upright RGB8 for one synchronous, opt-in local review.
 
     Supply a trusted, already prepared Reference. Keep pixels stable until
     return. A smaller global pass (e.g. 640) joins the original association
-    before keys are assigned. Invalid inputs and malformed results raise
+    before keys are assigned. Optional validation checks both pinned models
+    before inference and tests associated boxes on CPU before recognition.
+    Invalid inputs and malformed results raise
     ValueError, cancellation raises concurrent.futures.CancelledError,
     allocation failures raise MemoryError and other faults raise RuntimeError.
     """
-    result = _attempt(reference, width, height, pixels, small_edge)
-    del reference, width, height, pixels, small_edge
+    result = _attempt(reference, width, height, pixels, small_edge, validation)
+    del reference, width, height, pixels, small_edge, validation
     if isinstance(result, FrameReview):
         return result
     raise result
@@ -262,10 +291,11 @@ def inspect_frame(
 
 def _attempt(
     reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
+    validation: ValidationModels | None,
 ) -> FrameReview | type[Exception]:
     """Consume processing frames before the public wrapper raises a fresh signal."""
     try:
-        return _inspect(reference, width, height, pixels, small_edge)
+        return _inspect(reference, width, height, pixels, small_edge, validation)
     except (Exception, AsyncCancelledError) as error:
         _release_tracebacks(error)
         if isinstance(error, (CancelledError, AsyncCancelledError)):
@@ -279,7 +309,13 @@ def _attempt(
 
 def _inspect(
     reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
+    validation: ValidationModels | None,
 ) -> FrameReview:
+    assets = None
+    if validation is not None:
+        if type(validation) is not ValidationModels:
+            raise ValueError
+        assets = validation._verified_bytes()
     if small_edge is not None and (
         type(small_edge) is not int or not 0 < small_edge < reference.settings.long_edge
     ):
@@ -289,7 +325,13 @@ def _inspect(
     view = _pixels(request)
     if view is None:
         raise ValueError
+    validator = None
     with view:
+        if assets is not None:
+            from ._presence import Presence
+            from ._reference import _publish_geometry
+
+            validator = Presence(*assets, reference.check)
         image = reference.frame(width, height, view)
     settings = reference.settings
     groups = association_groups(_passes(reference, image, small_edge), settings, reference.check)
@@ -298,9 +340,24 @@ def _inspect(
     for group in groups:
         sources[str(len(faces))] = frozenset(face.source for face in group)
         faces.append(_merge(group, settings.weighted))
-    rows = tuple((str(i), reference._observe(image, face)) for i, face in enumerate(faces))
+    decisions = {}
+    rows = []
+    for i, face in enumerate(faces):
+        key = str(i)
+        if validator is not None:
+            box, landmarks = _publish_geometry(face.box, face.landmarks)
+            decisions[key] = validator.classify(image, box)
+            if decisions[key] == "rejected":
+                rows.append((key, Observation(
+                    box=box, landmarks=landmarks, score=face.score, tier="unusable",
+                    vectors={}, missing={reference.space.id: "unavailable"},
+                )))
+                continue
+        rows.append((key, reference._observe(image, face)))
     dimensions = {reference.space.id: reference.space.dimension}
-    original = _observations(rows, (), width, height, dimensions, reference.check)
-    result = _display(original, MappingProxyType(sources), _suppressed(original, reference.check))
+    original = _observations(tuple(rows), (), width, height, dimensions, reference.check)
+    eligible = {k: v for k, v in original.items() if decisions[k] != "rejected"} if decisions else original
+    result = _display(original, MappingProxyType(sources), _suppressed(eligible, reference.check),
+                      MappingProxyType(decisions))
     reference.check()
     return result
