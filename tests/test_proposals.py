@@ -742,13 +742,14 @@ def test_interleaved_extensions(monkeypatch, size, repeated, bridge):
     assert 0 < max(forward, calls) <= 2 * len(rows)**2
 
 
-@pytest.mark.parametrize("size, perturb, distinct, singleton", [
-    (40, 0., False, None), (5, 2**-24, False, None),
-    (40, 0., True, None), (40, 2**-24, True, None),
-    (40, 0., True, (0., 1.)), (40, 0., True, (0., -1.)),
-    (12, 0., True, (.8, -.6)),
+@pytest.mark.parametrize("size, perturb, distinct, singleton, tiers", [
+    (40, 0., False, None, False), (5, 2**-24, False, None, False),
+    (40, 0., True, None, False), (40, 2**-24, True, None, False),
+    (40, 0., True, (0., 1.), False), (40, 0., True, (0., -1.), False),
+    (12, 0., True, (.8, -.6), False),
+    pytest.param(40, 0., True, None, True, id="two-tiers"),
 ])
-def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct, singleton):
+def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct, singleton, tiers):
     from random import Random
 
     from gpu_accelerated_face_detection import _proposals
@@ -761,10 +762,13 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct,
     rows = {key: face(key) for key in ("a", "b")}
     links = []
     expected = [("a", "b", 1.)]
-    anchors = coefficients * 2
+    history = []
     late = singleton is not None and singleton[0] > 0
     step = 2**-38 if late else 2**-80
     for i in range(1, size + 1):
+        # The second tier competes only after the first exhausted the cache.
+        if tiers and i == 14:
+            coefficients = [1 - 2**-17] * 8
         first = f"c{i:02}-0"
         for event, c in enumerate(coefficients):
             key = f"c{i:02}-{event}"
@@ -774,11 +778,11 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct,
             if key != first:
                 links.append(owner_pair(first, key))
         # Each prior component contributes once within each event pair.
-        prior = i - 1
-        means = [math.fsum([a*b] * prior) / prior
-                 for a in coefficients for b in coefficients] if prior else []
-        terms = anchors + means
+        means = [math.fsum(previous[e] * b for previous in history) / len(history)
+                 for e in range(8) for b in coefficients] if history else []
+        terms = coefficients * 2 + means
         expected.append(("a", first, math.fsum(terms) / len(terms)))
+        history.append(coefficients)
 
     members = tuple(rows)
     cutoff = expected[-1][2] if perturb else .8
@@ -822,11 +826,15 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct,
                       constraints=gallery.Constraints(links=tuple(reversed(links))))
     assert provider.propose(reverse) == result
     assert 0 < calls <= 2 * len(rows)**2
-    if singleton:
+    if singleton or tiers:
         calls = 0
         items = list(rows.items())
-        Random(75).shuffle(items)
-        assert provider.propose(replace(sample, rows=dict(items))) == result
+        rng = Random(75)
+        rng.shuffle(items)
+        if tiers:
+            rng.shuffle(links)
+        shuffled = replace(sample, rows=dict(items), constraints=gallery.Constraints(links=tuple(links)))
+        assert provider.propose(shuffled) == result
         assert 0 < calls <= 2 * len(rows)**2
     if distinct and not perturb:
         # Only the refinement compares an observation against itself.
@@ -868,6 +876,34 @@ def test_reduction_tokens_distinguish_the_last_score_column(singleton):
     assert tokens.token(["a"]) != tokens.token(["b"])
     tokens.refine(score)
     assert tokens.token(["a"]) == tokens.token(["b"]) != tokens.token(["c"])
+
+
+def test_expanding_reduction_tokens_check_both_directions():
+    from gpu_accelerated_face_detection import _linkage
+
+    # Each pair agrees internally. The only distinguishing dot crosses
+    # cohorts. Reintroduce a copy of b after it has shared a token with a.
+    vectors = {"a": (1., 0.), "b": (1., 2**-30), "copy": (1., 2**-30), "x": (-1., 0.),
+               "c": (1., 2**-23), "d": (1., 2**-23 + 2**-46)}
+    calls = set()
+
+    def score(left, right):
+        calls.add((left, right))
+        return math.sumprod(vectors[left], vectors[right])
+
+    assert [k for k in "abcd" if score("a", k) != score("b", k)] == ["d"]
+    assert [k for k in "abcd" if score("c", k) != score("d", k)] == ["b"]
+    tokens = _linkage._BatchTokens(vectors, lambda: None)
+    tokens.refine(score, ["a", "b"])
+    shared = tokens.token(["a"])
+    assert shared == tokens.token(["b"])
+    tokens.refine(score, ["copy", "x"])
+    assert shared == tokens.token(["copy"])
+    calls.clear()
+    tokens.refine(score, ["c", "d"])
+    assert not any(left in "ab" and right in "ab" for left, right in calls)
+    assert tokens.token(["a"]) != tokens.token(["b"]) == tokens.token(["copy"])
+    assert tokens.token(["c"]) != tokens.token(["d"])
 
 
 @pytest.mark.parametrize("linked, repeated, outlier, shared", [

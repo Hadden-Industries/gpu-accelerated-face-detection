@@ -206,20 +206,16 @@ class _BatchTokens:
         self.check = check
         self.batches = {}
         self.shapes = {}
+        self.probes = {}
+        self.aliases = {}
+        self.covered = set()
 
-    def refine(self, score):
-        """Find equal rounded score rows without keeping a score matrix.
-
-        Split by one column at a time, including diagonal scores. Even a
-        singleton still probes all unresolved classes. Symmetry then permits
-        substituting either operand within this fixed set of observations.
-        """
-        representatives = {}
-        for key, vector in self.inputs.items():
-            self.check()
-            representatives.setdefault(vector, key)
-        unresolved = [representatives.values()]
-        for probe in representatives.values():
+    def _split(self, groups, probes, score):
+        """Split by rounded dots, including diagonals and singleton probes."""
+        unresolved = [group for group in groups if len(group) > 1]
+        for probe in probes:
+            if not unresolved:
+                break
             remaining = []
             for group in unresolved:
                 split = {}
@@ -228,21 +224,47 @@ class _BatchTokens:
                     split.setdefault(score(key, probe), []).append(key)
                 remaining.extend(part for part in split.values() if len(part) > 1)
             unresolved = remaining
-            if not unresolved:
-                return False
+        return unresolved
 
-        for group in unresolved:
+    def refine(self, score, active=None):
+        """Extend the proof without storing or revisiting the old score matrix.
+
+        Old classes need only new columns. New rows must agree against every
+        column, including retired contenders. Keep cohorts separate except
+        for identical inputs. Each ordered pair is probed at most once.
+        """
+        new = []
+        for key in self.inputs if active is None else active:
+            self.check()
+            if key in self.covered:
+                continue
+            self.covered.add(key)
+            vector = self.inputs[key]
+            if vector not in self.probes:
+                self.probes[vector] = key
+                new.append(key)
+        if not new:
+            return False
+
+        old = {}
+        for key, alias in self.aliases.items():
+            self.check()
+            old.setdefault(alias, []).append(key)
+        groups = self._split(old.values(), new, score)
+        groups.extend(self._split([new], self.probes.values(), score))
+        aliases = {key: key for key in self.probes.values()}
+        for group in groups:
             for key in group:
                 self.check()
-                representatives[self.inputs[key]] = group[0]
-        inputs = {}
-        for key, vector in self.inputs.items():
-            self.check()
-            inputs[key] = representatives[vector]
-        self.inputs = inputs
-        self.batches.clear()
-        self.shapes.clear()
-        return True
+                aliases[key] = group[0]
+        # The first proof replaces vector identities. Later expansions
+        # preserve every cached sum unless a previous class actually split.
+        invalidate = not old or any(aliases[key] != alias for key, alias in self.aliases.items())
+        self.aliases = aliases
+        if invalidate:
+            self.batches.clear()
+            self.shapes.clear()
+        return invalidate
 
     def token(self, batch):
         identity = batch[0], len(batch)
@@ -250,7 +272,8 @@ class _BatchTokens:
             counts = Counter()
             for key in batch:
                 self.check()
-                counts[self.inputs[key]] += 1
+                vector = self.inputs[key]
+                counts[self.aliases[self.probes[vector]] if self.aliases else vector] += 1
             shape = frozenset(counts.items())
             # Raw sums may outlive this shape. Never recycle their tokens.
             self.batches[identity] = shape, self.shapes.setdefault(shape, object())
@@ -291,18 +314,16 @@ class _Extensions:
         self.raw = OrderedDict()
         self.pending = {}
         self.evicted = False
-        self.tried_refinement = False
 
     def prepare_round(self, contenders, floor):
         """Prove interchangeability only for observations that can compete.
 
-        A later round may introduce a distinguishing score column. Restore
-        vector identities before using any tokens in that round. Pending
-        sums and exact totals refer to actual observations and remain valid.
+        Pending sums and exact totals refer to actual observations and
+        remain valid even if a later column splits a numerical class.
         """
         if not self.evicted:
             return
-        if self.tried_refinement and len(self.batches.inputs) == len(self.contributing):
+        if len(self.batches.covered) == len(self.contributing):
             return
         # Visit each core once even when many contenders share an endpoint.
         cores = set()
@@ -310,23 +331,9 @@ class _Extensions:
             self.check()
             if upper >= floor:
                 cores.update((left, right))
-        active = {}
-        for core in cores:
-            for key in core.clear:
-                self.check()
-                active[key] = self.contributing[key]
-        if self.tried_refinement:
-            if active.keys() <= self.batches.inputs.keys():
-                return
-            batches = _BatchTokens(self.contributing, self.check)
-        else:
-            # Pay for at most one streamed O(N²D) refinement per discovery.
-            self.tried_refinement = True
-            batches = _BatchTokens(active, self.check)
-            if not batches.refine(self.score):
-                return
-        self.batches = batches
-        self.raw.clear()
+        active = (key for core in cores for key in core.clear)
+        if self.batches.refine(self.score, active):
+            self.raw.clear()
 
     def begin_join(self, left, right, bursts):
         """Invalidate only reductions whose endpoints are about to change."""
