@@ -43,12 +43,18 @@ def discover(index):
             _require_matrix(right, torch, device, (len(query), 1))
             # A caller probe can change precision settings between transfers.
             _require_runtime(torch, index)
-            with torch.autocast("cuda", enabled=False):
-                result = torch.mm(left, right)
-            _require_matrix(result, torch, device, (len(rows), 1))
-            check()
-            values = result.tolist()  # Blocking device-to-host synchronization.
-            check()
+            stream = torch.cuda.current_stream(device)
+            try:
+                with torch.autocast("cuda", enabled=False):
+                    result = torch.mm(left, right)
+                _require_matrix(result, torch, device, (len(rows), 1))
+                # Finish the blocking copy before handing control to a probe.
+                values = result.tolist()
+            except BaseException:
+                # Dispatch can enqueue work even when no result reaches us.
+                stream.synchronize()
+                raise
+            # The caller must validate the full column before a retryable probe.
             if len(values) != len(rows) or any(type(value) is not float for (value,) in values):
                 raise RuntimeError
             return [value for (value,) in values]

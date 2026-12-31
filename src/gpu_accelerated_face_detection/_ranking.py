@@ -5,6 +5,7 @@ import math
 import struct
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable
+from fractions import Fraction
 from types import MappingProxyType
 
 from ._constraints import Contradiction, exclusions
@@ -90,22 +91,32 @@ def _decode(payload: bytes) -> tuple[float, ...]:
     return struct.unpack(f"<{len(payload) // 4}f", payload)
 
 
-def _dot(left, right, weights, observed=None):
+def _dot(left, right, weights):
     """Score ordered decoded branches without renormalizing either operand."""
     terms = []
     for key, weight in weights:
         reference = math.sumprod(left[key], right[key])
-        if observed is not None:
-            # Eight FP32 steps at unit magnitude. Check before weighting so
-            # even a zero weight cannot conceal a missing or defective product.
-            value = observed[key]
-            if not math.isfinite(value) or abs(value - reference) > 2**-20:
-                raise ValueError
         terms.append(weight * reference)
+    return _score(terms)
+
+
+def _score(terms):
+    """Reduce weighted CPU references in policy order for both providers."""
     score = math.fsum(terms)
     if not math.isfinite(score):
         raise ValueError
     return score
+
+
+def _require_parity(value, reference):
+    """Enforce the inclusive eight-step FP32 error limit before weighting."""
+    limit = 2**-20
+    error = abs(value - reference)
+    if not math.isfinite(value) or error > limit:
+        raise ValueError
+    # Subtraction can round a slightly excessive error onto the exact limit.
+    if error == limit and abs(Fraction(value) - Fraction(reference)) > limit:
+        raise ValueError
 
 
 def _score_block(candidates, start, stop, branches, check):
@@ -121,14 +132,22 @@ def _score_block(candidates, start, stop, branches, check):
     if products is None:
         return [_dot(query, row, weights) for row in decoded()]
     rows = list(decoded())
-    columns = {
-        key: products(query[key], [row[key] for row in rows], check) for key, _ in weights
-    }
-    scores = []
-    for index, row in enumerate(rows):
+    terms = [[] for _ in rows]
+    for key, weight in weights:
+        inputs = [row[key] for row in rows]
+        references = []
+        for vector in inputs:
+            check()
+            references.append(math.sumprod(query[key], vector))
+        column = products(query[key], inputs, check)
+        # A probe, allocation or later dispatch can trigger a smaller retry.
+        # Validate this entire bounded column first, even at zero weight.
+        for value, reference in zip(column, references, strict=True):
+            _require_parity(value, reference)
         check()
-        scores.append(_dot(query, row, weights, {key: column[index] for key, column in columns.items()}))
-    return scores
+        for weighted, reference in zip(terms, references, strict=True):
+            weighted.append(weight * reference)
+    return [_score(weighted) for weighted in terms]
 
 
 def _page(best, passing, request, check):

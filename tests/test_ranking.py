@@ -122,12 +122,18 @@ def torch_stub(monkeypatch):
             self.shape = (len(data), len(data[0]))
 
         def tolist(self):
+            runtime.pending = False
             return self.data
+
+    def current_stream(device):
+        assert device == ("cuda", 0)
+        return SimpleNamespace(synchronize=lambda: setattr(runtime, "pending", False))
 
     def mm(left, right):
         assert left.dtype == right.dtype == "float32"
         assert left.device == right.device == ("cuda", 0)
         runtime.widths.append(len(left.data))
+        runtime.pending = True
         if len(left.data) > runtime.capacity:
             raise runtime.OutOfMemoryError("private")
         values = [[sum(x * y for x, (y,) in zip(row, right.data, strict=True)) + runtime.error]
@@ -143,11 +149,12 @@ def torch_stub(monkeypatch):
 
     runtime = SimpleNamespace(
         __version__="2.16.0+cu132", version=SimpleNamespace(cuda="13.2"),
-        cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 1),
+        cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
+                             current_stream=current_stream),
         backends=SimpleNamespace(cuda=SimpleNamespace(matmul=SimpleNamespace(fp32_precision="ieee"))),
         device=lambda kind, index: (kind, index), float32="float32", tensor=Tensor,
         mm=mm, autocast=autocast, OutOfMemoryError=type("OOM", (RuntimeError,), {}),
-        widths=[], capacity=256, damage=None, error=0.0,
+        widths=[], capacity=256, damage=None, error=0.0, pending=False,
     )
     monkeypatch.setitem(sys.modules, "torch", runtime)
     monkeypatch.delenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", raising=False)
@@ -194,11 +201,87 @@ def test_cuda_checks_each_weighted_branch_even_when_deviations_cancel(torch_stub
         rows={"f": replace(row("B", 1), vectors={"x": vector(.5), "y": vector(0)})},
     )
     assert active.rank(sample).hits[0].score == .25
+    assert torch_stub.widths[-2:] == [1, 1]
     torch_stub.widths.clear()
     torch_stub.error = 2**-18
     torch_stub.damage = lambda _: setattr(torch_stub, "error", -torch_stub.error)
     assert active.rank(sample).reason == "rank-failed"
-    assert torch_stub.widths == [1, 1]
+    assert torch_stub.widths == [1]
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_cuda_branch_validation_precedes_later_oom_retry(torch_stub, corrupt):
+    settings = dict(spaces=SPACES + (Space(id="y", dimension=2),),
+                    policy=replace(POLICY, weights=(("x", .5), ("y", .5))))
+    vectors = {"x": vector(1), "y": vector(0)}
+    sample = request(query=replace(request().query, vectors=vectors),
+                     rows={p: replace(row(p, 1), vectors=vectors) for p in "BC"})
+    active = cuda_session(**settings)
+    torch_stub.widths.clear()
+
+    def damage(result):
+        if corrupt and torch_stub.widths == [2]:
+            result.data[0][0] = math.nan
+        if torch_stub.widths == [2, 2]:
+            raise torch_stub.OutOfMemoryError
+
+    torch_stub.damage = damage
+    result = active.rank(sample)
+    if corrupt:
+        assert result.status == "failed"
+        assert torch_stub.widths == [2]
+    else:
+        assert result == session(**settings).rank(sample)
+        assert torch_stub.widths == [2, 2, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("forced", [None, math.nan, 2**-20], ids=["clean", "nan", "outside"])
+def test_cuda_validates_entire_branch_before_retryable_probe(torch_stub, forced):
+    settings = dict(spaces=SPACES + (Space(id="y", dimension=2),),
+                    policy=replace(POLICY, weights=(("x", 1.), ("y", 0.))))
+    query = replace(request().query, vectors={"x": vector(1), "y": vector(1)})
+    sample = request(query=query, rows={
+        p: replace(row(p, 1), vectors={"x": vector(.5), "y": vector(-2**-80)})
+        for p in "BC"
+    })
+    probed = False
+
+    def cancelled():
+        nonlocal probed
+        if not probed and torch_stub.widths == [2, 2]:
+            probed = True
+            raise MemoryError
+        return False
+
+    def damage(result):
+        if forced is not None and torch_stub.widths == [2, 2]:
+            result.data[-1][0] = forced
+
+    active = cuda_session(cancelled=cancelled, **settings)
+    torch_stub.widths.clear()
+    torch_stub.damage = damage
+    result = active.rank(sample)
+    if forced is None:
+        assert probed and result == session(**settings).rank(sample)
+        assert torch_stub.widths == [2, 2, 1, 1, 1, 1]
+    else:
+        assert result.status == "failed"
+        assert not probed and torch_stub.widths == [2, 2]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("offset", [-2**-80, 0., 2**-80], ids=["outside", "equal", "inside"])
+def test_cuda_exact_inclusive_error_limit(torch_stub, sign, offset):
+    active = cuda_session()
+    observed = sign * 2**-20
+    sample = request(rows={"b": row("B", sign * offset)})
+    torch_stub.damage = lambda result: result.data[0].__setitem__(0, observed)
+    result = active.rank(sample)
+    if offset < 0:
+        assert result.reason == "rank-failed"
+    else:
+        assert result == session().rank(sample)
+        assert result.hits[0].score == sign * offset
 
 
 def test_cuda_scans_only_eligible_rows_and_publishes_reference_scores(torch_stub):
@@ -237,10 +320,40 @@ def test_cuda_checks_even_zero_weight_branches(torch_stub, damage):
 
 
 def test_cuda_cancellation_after_dispatch_discards_block(torch_stub):
-    active = cuda_session(block_size=2, cancelled=lambda: bool(torch_stub.widths))
+    pending = []
+
+    def cancelled():
+        if torch_stub.widths:
+            pending.append(torch_stub.pending)
+            return True
+        return False
+
+    active = cuda_session(block_size=2, cancelled=cancelled)
     torch_stub.widths.clear()
     assert active.rank(request()).status == "cancelled"
     assert torch_stub.widths == [2]
+    assert pending == [False]
+    assert not torch_stub.pending
+
+
+@pytest.mark.parametrize("failure", ["dispatch", "metadata", "transfer"])
+def test_cuda_settles_dispatch_on_failure(torch_stub, failure):
+    active = cuda_session()
+
+    def fail():
+        raise RuntimeError
+
+    def damage(result):
+        if failure == "dispatch":
+            fail()
+        elif failure == "metadata":
+            result.shape = (1,)
+        else:
+            result.tolist = fail
+
+    torch_stub.damage = damage
+    assert active.rank(request()).reason == "rank-failed"
+    assert not torch_stub.pending
 
 
 @pytest.mark.parametrize("operation", ["analyze", "reembed"])
