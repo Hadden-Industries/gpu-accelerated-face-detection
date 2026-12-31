@@ -64,13 +64,13 @@ class Encoder:
         return np.array([next(self.outputs)], np.float32)
 
 
-def session(detector, encoder, check=lambda: None, **settings):
-    """Use only the approved synthetic asset bytes and a single two-axis space."""
+def session(detector, encoder, check=lambda: None, *, dimension=2, **settings):
+    """Use only the approved synthetic asset bytes and a single space."""
     from gpu_accelerated_face_detection._reference import Reference
     profile = Description(
         profile=REQUEST.profile, detector="fixture", preprocessing="fixture-bgr",
         weights=(("fixture", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),),
-        spaces=(Space(id="xy", dimension=2),),
+        spaces=(Space(id="xy", dimension=dimension),),
         policy=Policy(id="test", weights=(("xy", 1.0),), thresholds=()),
         providers=("fixture",), operations=("analyze", "reembed"),
         reference=analysis.ReferenceSettings(**settings),
@@ -2256,6 +2256,55 @@ def test_normalized_sum_rejects_residue_but_allows_tiny_features(operation, oppo
         assert not vectors and missing == {"xy": "invalid-vector"}
     else:
         assert not missing and vectors == {"xy": struct.pack("<ff", 1, 0)}
+
+
+def assert_flip_pair(a, b, expected):
+    """Check both view orders and both consumers, including the small components."""
+    for pair in ((a, b), (b, a)):
+        active = session(Detector([FACE]), Encoder(*(pair * 2)), dimension=3)
+        request = reembed_request()
+        with np.errstate(all="raise"):
+            result = active.analyze(REQUEST)
+            assert result.status == "ok", result
+            face, = result.observations.values()
+            retry = active.reembed(replace(request, geometry={"first": request.geometry["first"]}))
+            assert retry.status == "ok", retry
+        assert retry.vectors.get("first", {}) == face.vectors
+        assert retry.missing.get("first", {}) == face.missing
+        if expected is None:
+            assert not face.vectors and face.missing == {"xy": "invalid-vector"}
+        else:
+            assert not face.missing
+            assert face.vectors == {"xy": struct.pack("<3f", *expected)}
+
+
+def test_flip_accepts_minimum_subnormal_view():
+    """A tiny but nonzero row has the same weight as a large row."""
+    assert_flip_pair((2**-149, 0, 0), (0, 2.**127, 0), (math.sqrt(.5), math.sqrt(.5), 0))
+
+
+@pytest.mark.parametrize("scale", [1, 3])
+@pytest.mark.parametrize("k", [-46, -45, -44, 44, 45, 46])
+def test_flip_near_cancellation_is_scale_invariant(scale, k):
+    """The sum has length about |d|/sqrt(2), straddling 2**-50 at 45/46."""
+    d = k * 2**-55
+    # Rationalizing sqrt(1+d²/2)-1 gives d²/4 to leading order.
+    # After normalization the omitted relative terms are O(d²), below FP32 precision.
+    expected = None if abs(k) <= 45 else (abs(d)/4, abs(d)/4, math.copysign(1., d))
+    assert_flip_pair((1, 1, 0), (-scale, -scale, scale*d), expected)
+
+
+@pytest.mark.parametrize("scale", [2**-49, 1., 2.**127])
+@pytest.mark.parametrize("extra", [False, True])
+def test_flip_distinguishes_sums_rounding_to_the_cutoff(scale, extra):
+    """The squared length is t² + z² - 3t⁴/4 + O(t⁶), even for subnormal scale*z."""
+    t = 2**-50
+    z = t*t if extra else 0.
+    expected = (t/2, 1., t) if extra else None
+    assert_flip_pair((1, 0, 0), (-scale, scale*t, scale*z), expected)
+    # Rotate the axes and reverse two signs.
+    rotated = (-t, -t/2, 1.) if extra else None
+    assert_flip_pair((0, -1, 0), (-scale*z, scale, scale*t), rotated)
 
 
 def test_flip_survives_recycled_crop_and_feature_storage():

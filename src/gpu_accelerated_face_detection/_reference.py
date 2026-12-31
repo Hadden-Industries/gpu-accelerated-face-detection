@@ -161,12 +161,42 @@ def _native_errors():
         raise
 
 
-def _unit(values: np.ndarray, *, minimum_norm: float = 0.) -> np.ndarray | None:
-    """Normalize in double precision so even finite FP32 extremes are safe."""
-    norm = math.hypot(*values)
-    if not math.isfinite(norm) or norm <= minimum_norm:
+_MIN_SUM_NORM = 4 * math.ulp(1.)
+_COSINE_SQUARED_LIMIT = (1 - Fraction(_MIN_SUM_NORM)**2 / 2)**2
+
+
+def _unit(values: np.ndarray) -> np.ndarray:
+    """Give exactly proportional finite nonzero rows identical magnitudes before hypot."""
+    scaled = values / np.abs(values).max()
+    return scaled / math.hypot(*scaled)
+
+
+def _flip_direction(original: np.ndarray, flipped: np.ndarray) -> np.ndarray | None:
+    """Normalize the unit sum without amplifying binary64 noise near cancellation."""
+    combined = _unit(original) + _unit(flipped)
+    norm = math.hypot(*combined)
+    if norm > math.sqrt(math.ulp(1.)):
+        return combined / norm
+
+    # Every FP32 value is an integer multiple of 2**-149. On this grid,
+    # compare 2 + 2*cos(angle) to the squared cutoff without rounding.
+    x = [int(math.ldexp(v, 149)) for v in original]
+    y = [int(math.ldexp(v, 149)) for v in flipped]
+    a = math.sumprod(x, x)
+    b = math.sumprod(y, y)
+    c = math.sumprod(x, y)
+    limit = _COSINE_SQUARED_LIMIT
+    if c < 0 and c*c * limit.denominator >= a*b * limit.numerator:
         return None
-    return values / norm
+
+    # Multiply the unit sum by both lengths before rounding to binary64.
+    # Each length is at least one, so 256 fractional bits bound relative
+    # root error by 2**-256. Even after division by a sum just above 2**-50,
+    # the root errors contribute less than the smallest FP32 subnormal.
+    length_x = math.isqrt(a << 512)
+    length_y = math.isqrt(b << 512)
+    direction = np.array([u * length_y + v * length_x for u, v in zip(x, y)], np.float64)
+    return direction / math.hypot(*direction)
 
 
 class Reference:
@@ -254,10 +284,11 @@ class Reference:
         self.check()
         if type(raw) is not np.ndarray or raw.shape != (1, self.space.dimension) or raw.dtype != np.float32:
             return None
-        # Widening a signaling NaN can raise before _unit sees the row.
-        if not np.isfinite(raw).all():
+        # Widening a signaling NaN can raise. Keep the exact FP32 values
+        # until both views are available for the cancellation check.
+        if not np.isfinite(raw).all() or not raw.any():
             return None
-        return _unit(raw[0].astype(np.float64))
+        return raw[0].astype(np.float64)
 
     def _crop(self, image: np.ndarray, box, landmarks, score: float) -> np.ndarray | None:
         """Align prechecked points on the original frame for either operation."""
@@ -281,8 +312,7 @@ class Reference:
         if original is not None:
             flipped = self._feature(mirror)
             if flipped is not None:
-                # Only sums of normalized views have a known rounding scale.
-                vector = _unit(original + flipped, minimum_norm=4 * math.ulp(1.))
+                vector = _flip_direction(original, flipped)
         if vector is None:
             return None
         # A finite unit vector can have components that round to subnormals or zero.
