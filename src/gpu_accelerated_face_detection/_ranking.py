@@ -211,10 +211,10 @@ def rank(
         try:
             vectors, rows, blocked = _gallery(request, dimensions, check)
         except Contradiction as error:
-            _release_tracebacks(error)
+            _release_tracebacks(error, request)
             return RankFailure(**bindings, status="invalid-input", reason="contradictory-constraints")
         except (ValueError, KeyError, TypeError, OverflowError) as error:
-            _release_tracebacks(error)
+            _release_tracebacks(error, request)
             return RankFailure(**bindings, status="invalid-input", reason="invalid-gallery")
         if any(space not in vectors for space, _ in policy.weights):
             return RankFailure(**bindings, status="unavailable", reason="missing-query-branch")
@@ -222,5 +222,5 @@ def rank(
         check()
         return result
     except (Exception, AsyncCancelledError) as error:
-        status, reason = _failure(error, "rank")
+        status, reason = _failure(error, "rank", request)
         return RankFailure(**bindings, status=status, reason=reason)

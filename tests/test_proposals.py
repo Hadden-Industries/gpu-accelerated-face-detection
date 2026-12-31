@@ -1202,16 +1202,35 @@ def test_invalid_prototypes_hints_policy_bindings_and_vectors_fail_atomically():
         assert not hasattr(result, "groups") and "private" not in repr(result)
 
 
-@pytest.mark.parametrize("failure", ["iteration", "context", "lookup"])
-def test_reused_mapping_error_releases_proposal_rows(failure):
+@pytest.mark.parametrize("failure", ["iteration", "context", "lookup", "coroutine", "async-generator", "vectors"])
+@pytest.mark.parametrize("history", ["generator", "coroutine"])
+def test_reused_mapping_error_releases_proposal_rows(failure, history):
+    import asyncio
     import gc
     import weakref
 
     error = KeyError()
 
+    def previous():
+        try:
+            raise error
+        except KeyError:
+            yield error.__traceback__
+
+    async def prior_read():
+        try:
+            raise error
+        except KeyError:
+            return error.__traceback__
+
+    if history == "generator":
+        prior, = previous()
+    else:
+        prior = asyncio.run(prior_read())
+
     class Rows(dict):
         def __iter__(self):
-            if failure != "lookup":
+            if failure in ("iteration", "context"):
                 try:
                     raise error
                 except KeyError:
@@ -1221,16 +1240,35 @@ def test_reused_mapping_error_releases_proposal_rows(failure):
             yield from super().__iter__()
 
         def __getitem__(self, key):
+            async def route(task):
+                return await task
+
+            if failure in ("coroutine", "vectors"):
+                return asyncio.run(route(self.read(key)))
+            if failure == "async-generator":
+                return asyncio.run(anext(self.stream(key)))
             raise error
 
-    rows = Rows(a=face("A"))
-    borrowed = weakref.ref(rows)
+        async def read(self, key):
+            raise error
+
+        async def stream(self, key):
+            raise error
+            yield
+
+    if failure == "vectors":
+        rows = {"a": replace(face("A"), vectors=Rows(face("A").vectors))}
+        borrowed = weakref.ref(rows["a"].vectors)
+    else:
+        rows = Rows(a=face("A"))
+        borrowed = weakref.ref(rows)
     active = session()
     result = active.propose(request(rows))
     assert (result.status, result.reason) == ("invalid-input", "invalid-gallery")
     del rows
     gc.collect()
     assert borrowed() is None
+    assert error.__traceback__ is prior
 
 
 def test_late_cancellation_resource_and_probe_failures_are_bounded_and_retryable(monkeypatch):

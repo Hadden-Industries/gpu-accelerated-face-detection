@@ -312,10 +312,10 @@ def propose(request, description, dimensions, cancelled):
         try:
             rows, vectors, review, known, anonymous = _snapshot(request, dimensions, policy.weights, check)
         except Contradiction as error:
-            _release_tracebacks(error)
+            _release_tracebacks(error, request)
             return ProposeFailure(**bindings, status="invalid-input", reason="contradictory-constraints")
         except (ValueError, KeyError, TypeError, OverflowError) as error:
-            _release_tracebacks(error)
+            _release_tracebacks(error, request)
             return ProposeFailure(**bindings, status="invalid-input", reason="invalid-gallery")
 
         def score(left, right):
@@ -339,5 +339,5 @@ def propose(request, description, dimensions, cancelled):
         check()
         return result
     except (Exception, AsyncCancelledError) as error:
-        status, reason = _failure(error, "propose")
+        status, reason = _failure(error, "propose", request)
         return ProposeFailure(**bindings, status=status, reason=reason)

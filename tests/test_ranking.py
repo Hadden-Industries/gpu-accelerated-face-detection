@@ -1,5 +1,6 @@
 """Independent face-compute/1 gallery fixtures with no models or image data."""
 
+import asyncio
 import errno
 import gc
 import math
@@ -599,7 +600,7 @@ def test_cancellation_probe_failure_during_gallery_read(error, status, reason):
     assert active.rank(request()).status == "ok"
 
 
-@pytest.mark.parametrize("chain", ["cause", "context", "group"])
+@pytest.mark.parametrize("chain", ["cause", "context", "group", "future", "wrapped-future"])
 @pytest.mark.parametrize("generator_history", [True, False])
 def test_nested_probe_failure_preserves_only_prior_traceback(chain, generator_history):
     class Rows(dict):
@@ -622,6 +623,8 @@ def test_nested_probe_failure_preserves_only_prior_traceback(chain, generator_hi
             prior = error.__traceback__
 
     def probe():
+        if chain == "wrapped-future":
+            return future.result()
         try:
             raise error
         except ValueError:
@@ -631,10 +634,14 @@ def test_nested_probe_failure_preserves_only_prior_traceback(chain, generator_hi
                 raise RuntimeError from None
         raise ExceptionGroup("probe", [error])
 
-    active = session(cancelled=probe)
-    rows = Rows(request().rows)
-    borrowed = weakref.ref(rows)
-    assert active.rank(request(rows=rows)).status == "failed"
+    with asyncio.Runner() as runner:
+        future = runner.get_loop().create_future()
+        if chain in ("future", "wrapped-future"):
+            future.set_exception(error)
+        active = session(cancelled=future.result if chain == "future" else probe)
+        rows = Rows(request().rows)
+        borrowed = weakref.ref(rows)
+        assert active.rank(request(rows=rows)).status == "failed"
     del rows
     gc.collect()
     assert borrowed() is None

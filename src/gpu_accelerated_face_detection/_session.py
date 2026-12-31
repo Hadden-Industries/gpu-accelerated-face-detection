@@ -8,8 +8,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
-from dis import opmap
-from inspect import CO_GENERATOR
+from inspect import CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, get_args
 
@@ -309,7 +308,7 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
     return None
 
 
-def _release_tracebacks(error: BaseException) -> None:
+def _release_tracebacks(error: BaseException, request=None, pixels: memoryview | None = None) -> None:
     """Detach this call's frames when consuming an exception a supplier may reuse.
 
     The first traceback frame is the active handler's frame. Descendants
@@ -321,6 +320,18 @@ def _release_tracebacks(error: BaseException) -> None:
     if head is None:
         return
     frames = {head.tb_frame}
+    # Only the declared borrow sites count. A probe and its own locals can
+    # legitimately be shared with a previous use of the same exception.
+    inputs = set()
+    if type(request) is RankRequest or type(request) is ProposeRequest:
+        inputs.add(id(getattr(request, "rows", None)))
+    if type(request) is ProposeRequest:
+        inputs.add(id(getattr(request, "prototypes", None)))
+    if type(request) is ReembedRequest:
+        inputs.add(id(getattr(request, "geometry", None)))
+    if pixels is not None:
+        inputs.add(id(pixels))
+    inputs.discard(id(None))
     pending = [error]
     seen = set()
     while pending:
@@ -329,25 +340,33 @@ def _release_tracebacks(error: BaseException) -> None:
             continue
         seen.add(id(current))
         tail = traceback.__get__(current)
-        previous = None
-        while tail is not None:
-            frame = tail.tb_frame
-            while frame is not None and frame not in frames:
-                frame = frame.f_back
-            if frame is None:
-                # Iteration can unwind a mapping's generator before the
-                # handler runs, severing f_back even for a live traceback.
-                # An explicit raise cannot have entered that generator, so
-                # anything following the raise belongs to an earlier use.
-                if (
-                    previous is None or tail.tb_frame.f_back is not None
-                    or not tail.tb_frame.f_code.co_flags & CO_GENERATOR
-                    or previous.tb_frame.f_code.co_code[previous.tb_lasti] == opmap["RAISE_VARARGS"]
-                ):
-                    break
-            frames.add(tail.tb_frame)
-            previous = tail
-            tail = tail.tb_next
+        node = tail
+        while node is not None:
+            frame = node.tb_frame
+            ancestor = frame
+            while ancestor is not None and ancestor not in frames:
+                ancestor = ancestor.f_back
+            owned = ancestor is not None
+            if owned and frame.f_code is _snapshot.__code__:
+                # The first argument is the actual mapping, including a
+                # nested row's vectors. Never fetch it from the caller again.
+                source = frame.f_locals.get(frame.f_code.co_varnames[0])
+                if source is not None:
+                    inputs.add(id(source))
+            if not owned and frame.f_code.co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR):
+                # Unwound resumable frames can lose f_back. A native rethrow
+                # can also append unrelated history at a call instruction.
+                # Require a package frame or a direct reference to a loan.
+                module = frame.f_globals.get("__name__")
+                owned = (type(module) is str and module.startswith(__name__.rpartition(".")[0] + ".")) or any(
+                    id(value) in inputs for value in frame.f_locals.values()
+                )
+            if owned:
+                frames.add(frame)
+                # A detached wrapper can precede the actual borrower. Keep
+                # the original suffix after the last demonstrated owner.
+                tail = node.tb_next
+            node = node.tb_next
         traceback.__set__(current, tail)
         for link in (BaseException.__cause__, BaseException.__context__):
             related = link.__get__(current)
@@ -359,9 +378,10 @@ def _release_tracebacks(error: BaseException) -> None:
 
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank", "propose"],
+    request=None, pixels: memoryview | None = None,
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
-    _release_tracebacks(error)
+    _release_tracebacks(error, request, pixels)
     if isinstance(error, (CancelledError, AsyncCancelledError)):
         return "cancelled", f"{stage}-cancelled"
     if isinstance(error, _SolverLimit):
@@ -492,6 +512,7 @@ class _Session:
         bindings = _request_bindings(request, "photo")
         operation = "reembed" if expected is ReembedRequest else "analyze"
         stage: FailureStage = "binding"
+        pixels = None
         try:
             if type(request) is not expected or not all(map(_identifier, bindings.values())) or (
                 self._description.profile is not None and bindings["profile"] != self._description.profile
@@ -514,7 +535,7 @@ class _Session:
                     try:
                         stored = _stored(request, self._dimensions, self._reference.check)
                     except (ValueError, TypeError, KeyError, OverflowError) as error:
-                        _release_tracebacks(error)
+                        _release_tracebacks(error, request)
                         return AnalysisFailure(
                             **bindings, operation=operation, stage=stage,
                             status="invalid-input", reason="stored-geometry-or-space",
@@ -536,7 +557,7 @@ class _Session:
                 self._reference.check()
             return result
         except (Exception, AsyncCancelledError) as error:
-            status, reason = _failure(error, stage)
+            status, reason = _failure(error, stage, request, pixels)
             return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)
 
 
