@@ -193,7 +193,8 @@ def test_presence_checks_both_assets_before_loading_or_detecting(presence):
     assert loaded == [models.mesh, models.blaze] and result.validation == {}
 
 
-def test_presence_rejected_bridge_never_aligns_or_claims_neighbours(presence):
+@pytest.mark.parametrize("percent", [70, 60])
+def test_presence_rejected_bridge_never_aligns_or_claims_neighbours(presence, percent):
     from gpu_accelerated_face_detection import review
 
     models, loaded, blobs, outputs = presence
@@ -205,7 +206,9 @@ def test_presence_rejected_bridge_never_aligns_or_claims_neighbours(presence):
     reference = session(Detector(rows), encoder, tiles=False)._reference
     outputs.extend([mesh_result(-2), mesh_result(-2), mesh_result(-3), blaze_result(),
                     blaze_result(), mesh_result(-2)])
-    result = review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    result = review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)),
+                                  validation=models, overlap_percent=percent)
+    assert result.overlap_percent == percent
     assert loaded == [models.mesh, models.blaze] and len(blobs) == 6
     assert len(encoder.edges) == 6 and [row[0] for _, row in encoder.aligned] == [312, 322, 432]
     assert result.validation == {"0": "retained", "1": "retained", "2": "rejected", "3": "retained"}
@@ -384,42 +387,75 @@ def test_review_quality_rejects_invalid_measurements(changes):
 
 
 OVERLAP = "greedy-overlap-over-70-percent-of-smaller-box"
+TRIAL_OVERLAP = "greedy-overlap-over-60-percent-of-smaller-box"
 
 
-def review_single_pass(*rows):
+def review_single_pass(*rows, **options):
     from gpu_accelerated_face_detection.review import inspect_frame
 
     detector = Detector(rows)
     reference = session(detector, Encoder(*([[1, 0]]*(2*len(rows)))), tiles=False)._reference
-    result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)))
+    result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), **options)
     assert len(detector.calls) == 1
     return result
 
 
+@pytest.mark.parametrize("percent", [True, False, 60., 70., "60", None, 59, 65, 71, type("Int", (int,), {})(60)])
+def test_review_rejects_invalid_overlap_before_processing(percent, presence, monkeypatch):
+    from gpu_accelerated_face_detection import review
+
+    models, loaded, blobs, _ = presence
+    detector = Detector([])
+    monkeypatch.setattr(review, "_pixels", lambda request: pytest.fail("read pixels"))
+    monkeypatch.setattr(review.ValidationModels, "_verified_bytes", lambda self: pytest.fail("checked models"))
+    with pytest.raises(ValueError):
+        review.inspect_frame(review_reference(detector), 120, 112, memoryview(REQUEST.rgb),
+                             validation=models, overlap_percent=percent)
+    assert not detector.calls and not loaded and not blobs
+
+
+def test_review_trial_can_hide_distinct_depictions_and_restore_only_their_group():
+    # 130/200 overlap despite disjoint landmark ranges. The other pair overlaps by 90%.
+    rows = (review_row(400), review_row(470), review_row(900), review_row(920))
+    default = review_single_pass(*rows)
+    assert default == review_single_pass(*rows, overlap_percent=70)
+    assert default.overlap_percent == 70 and default.suppressed == {"2": "3"}
+    trial = review_single_pass(*rows, overlap_percent=60)
+    assert trial.observations == default.observations and trial.sources == default.sources
+    assert trial.suppressed == {"0": "1", "2": "3"}
+    assert trial.reasons == {"0": TRIAL_OVERLAP, "2": TRIAL_OVERLAP}
+    revised = trial.keep_separate("0", "1")
+    assert revised.overlap_percent == 60 and revised.visible == default.visible
+    assert revised.suppressed == {"2": "3"} and revised.reasons == {"2": TRIAL_OVERLAP}
+
+
+@pytest.mark.parametrize("percent,centre,reason", [(70, 556, OVERLAP), (60, 568, TRIAL_OVERLAP)])
 @pytest.mark.parametrize("step", [-1, 0, 1])
-def test_review_overlap_of_smaller_box_at_detector_precision(step):
+def test_review_overlap_of_smaller_box_at_detector_precision(step, percent, centre, reason):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    # Right edge 580. Exactly 84/120 at x=556, despite the different scales.
-    other = review_row(556, side=120, scale=.5, shift=-20)
+    # Right edge 580. Exactly 84/120 at x=556 or 72/120 at x=568.
+    other = review_row(centre, side=120, scale=.5, shift=-20)
     if step:
         other[0] = np.nextafter(np.float32(other[0]), np.float32(other[0]+step))
     detector = Detector([review_row(side=160, score=.95)], [other])
-    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)),
+                           small_edge=640, overlap_percent=percent)
     assert len(result.observations) == 2 and len(detector.calls) == 2
     assert result.suppressed == ({"1": "0"} if step < 0 else {})
-    assert result.reasons == ({"1": OVERLAP} if step < 0 else {})
+    assert result.reasons == ({"1": reason} if step < 0 else {})
 
 
+@pytest.mark.parametrize("percent,start", [(70, 30), (60, 40)])
 @pytest.mark.parametrize("left", [0, 2.**-60])
-def test_review_preserves_subtraction_residue_at_coverage_threshold(left):
+def test_review_preserves_subtraction_residue_at_coverage_threshold(left, percent, start):
     first = review_row(50, side=100, score=.95)
     first[0] = left
     other = review_row(115, side=100)
-    other[:4] = [30, 250, 170, 100]
-    result = review_single_pass(first, other)
+    other[:4] = [start, 250, 200-start, 100]
+    result = review_single_pass(first, other, overlap_percent=percent)
     assert result.observations["0"].box == (left, 250, 100, 350)
-    assert result.observations["1"].box == (30, 250, 200, 350)
+    assert result.observations["1"].box == (start, 250, 200, 350)
     assert 100-left == 100  # Binary64 subtraction erases the difference in smaller area.
     assert result.suppressed == ({"1": "0"} if left else {})
 
@@ -450,10 +486,10 @@ def test_review_sparse_and_dense_frames_avoid_all_pairs(layout, monkeypatch):
     comparisons = 0
     overlap = review._over_threshold
 
-    def compare(first, second):
+    def compare(first, second, overlap_percent):
         nonlocal comparisons
         comparisons += 1
-        return overlap(first, second)
+        return overlap(first, second, overlap_percent)
 
     monkeypatch.setattr(review, "_over_threshold", compare)
     rows = [review_row(i+1 if layout == "horizontal" else 500,

@@ -60,6 +60,7 @@ class FrameReview:
     reasons: Mapping[str, str]
     validation: Mapping[str, Literal["retained", "inconclusive", "rejected"]] = field(
         default_factory=lambda: MappingProxyType({}))
+    overlap_percent: Literal[60, 70] = 70
 
     def keep_separate(self, first: str, second: str) -> "FrameReview":
         """Reveal a shared group in full, preserving all other display decisions.
@@ -73,16 +74,16 @@ class FrameReview:
         if representative != self.suppressed.get(second, second):
             return replace(self)
         remaining = {key: value for key, value in self.suppressed.items() if value != representative}
-        return _display(self.observations, self.sources, remaining, self.validation)
+        return _display(self.observations, self.sources, remaining, self.validation, self.overlap_percent)
 
 
-def _display(original, sources, suppressed, validation):
+def _display(original, sources, suppressed, validation, overlap_percent):
     """Build read-only views from direct links, keeping original order and evidence."""
     visible = {key: face for key, face in original.items()
                if key not in suppressed and validation.get(key) != "rejected"}
-    reasons = dict.fromkeys(suppressed, "greedy-overlap-over-70-percent-of-smaller-box")
+    reasons = dict.fromkeys(suppressed, f"greedy-overlap-over-{overlap_percent}-percent-of-smaller-box")
     return FrameReview(original, sources, MappingProxyType(visible),
-                       MappingProxyType(suppressed), MappingProxyType(reasons), validation)
+                       MappingProxyType(suppressed), MappingProxyType(reasons), validation, overlap_percent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,12 +200,12 @@ def _short_side(face):
     return min(right-left, bottom-top)
 
 
-def _over_threshold(first, second):
+def _over_threshold(first, second, overlap_percent):
     """Compare exact published edges, including any residue lost by float subtraction."""
     l, t, r, b = first
     x, y, u, v = second
     width, height = min(r, u)-max(l, x), min(b, v)-max(t, y)
-    return width > 0 and height > 0 and 10*width*height > 7*min((r-l)*(b-t), (u-x)*(v-y))
+    return width > 0 and height > 0 and 100*width*height > overlap_percent*min((r-l)*(b-t), (u-x)*(v-y))
 
 
 def _candidates(index, box, horizontal, vertical, check):
@@ -224,7 +225,7 @@ def _candidates(index, box, horizontal, vertical, check):
     return by_x
 
 
-def _suppressed(original, check):
+def _suppressed(original, check, overlap_percent):
     """Claim unassigned originals once, before selecting each usable representative."""
     if len(original) < 2:
         return {}
@@ -254,7 +255,7 @@ def _suppressed(original, check):
         group = [leader]
         for peer in _candidates(leader, boxes[leader], horizontal, vertical, check):
             check()
-            if _over_threshold(boxes[leader], boxes[peer]):
+            if _over_threshold(boxes[leader], boxes[peer], overlap_percent):
                 group.append(peer)
         usable = (i for i in group if original[str(i)].vectors)
         representative = max(usable, key=priority, default=leader)
@@ -270,7 +271,7 @@ def _suppressed(original, check):
 
 def inspect_frame(
     reference: Reference, width: int, height: int, pixels: memoryview, *, small_edge: int | None = None,
-    validation: ValidationModels | None = None,
+    validation: ValidationModels | None = None, overlap_percent: Literal[60, 70] = 70,
 ) -> FrameReview:
     """Borrow flat upright RGB8 for one synchronous, opt-in local review.
 
@@ -279,12 +280,14 @@ def inspect_frame(
     before keys are assigned. Optional validation checks both pinned models
     before inference and classifies every associated box on CPU before
     recognition starts for any face in the frame.
+    A leader can claim another box only above overlap_percent of the
+    smaller area. Supply the integer 70 (default) or 60 (experimental).
     Invalid inputs and malformed results raise
     ValueError, cancellation raises concurrent.futures.CancelledError,
     allocation failures raise MemoryError and other faults raise RuntimeError.
     """
-    result = _attempt(reference, width, height, pixels, small_edge, validation)
-    del reference, width, height, pixels, small_edge, validation
+    result = _attempt(reference, width, height, pixels, small_edge, validation, overlap_percent)
+    del reference, width, height, pixels, small_edge, validation, overlap_percent
     if isinstance(result, FrameReview):
         return result
     raise result
@@ -292,11 +295,11 @@ def inspect_frame(
 
 def _attempt(
     reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
-    validation: ValidationModels | None,
+    validation: ValidationModels | None, overlap_percent: Literal[60, 70],
 ) -> FrameReview | type[Exception]:
     """Consume processing frames before the public wrapper raises a fresh signal."""
     try:
-        return _inspect(reference, width, height, pixels, small_edge, validation)
+        return _inspect(reference, width, height, pixels, small_edge, validation, overlap_percent)
     except (Exception, AsyncCancelledError) as error:
         _release_tracebacks(error)
         if isinstance(error, (CancelledError, AsyncCancelledError)):
@@ -310,8 +313,10 @@ def _attempt(
 
 def _inspect(
     reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
-    validation: ValidationModels | None,
+    validation: ValidationModels | None, overlap_percent: Literal[60, 70],
 ) -> FrameReview:
+    if type(overlap_percent) is not int or overlap_percent not in (60, 70):
+        raise ValueError
     assets = None
     if validation is not None:
         if type(validation) is not ValidationModels:
@@ -361,7 +366,7 @@ def _inspect(
     dimensions = {reference.space.id: reference.space.dimension}
     original = _observations(tuple(rows), (), width, height, dimensions, reference.check)
     eligible = {k: v for k, v in original.items() if decisions[k] != "rejected"} if decisions else original
-    result = _display(original, MappingProxyType(sources), _suppressed(eligible, reference.check),
-                      MappingProxyType(decisions))
+    result = _display(original, MappingProxyType(sources), _suppressed(eligible, reference.check, overlap_percent),
+                      MappingProxyType(decisions), overlap_percent)
     reference.check()
     return result

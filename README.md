@@ -20,20 +20,26 @@ the original passes in `sources`.
 
 All boxes except validation rejections participate, including rows from the same pass.
 In descending detector score order, each unclaimed row takes only
-unclaimed boxes overlapping it by **more than 70% of the smaller area**
-in upright frame coordinates. Exactly 70% stays separate. There is no
+unclaimed boxes overlapping it by **more than 70% of the smaller area** by default
+in upright frame coordinates. At exactly the cutoff, neither row can claim
+the other directly, but a third leader can claim both. There is no
 extra crop or landmark check during suppression. A claimed neighbour cannot extend the group.
+
+Pass `overlap_percent=60` to `inspect_frame` to try the experimental cutoff.
+This can hide distinct people with overlapping boxes. Only the integers
+`70` and `60` are accepted. Check `result.overlap_percent` for the active cutoff.
 
 After membership is fixed, the highest-scoring original with a vector
 represents the group. If none has a vector, the leader remains visible.
 Both choices break ties by larger numeric row index. The reason
-`greedy-overlap-over-70-percent-of-smaller-box` refers to the leader.
+`greedy-overlap-over-70-percent-of-smaller-box` (or
+`greedy-overlap-over-60-percent-of-smaller-box` in the trial) refers to the leader.
 Two members may overlap each other less than they overlap that leader.
 
 Use `revised = result.keep_separate("0", "2")` with two distinct original
 keys from this frame to reveal their entire shared group. Other groups
 and earlier separations stay unchanged. Keep using the returned view.
-These experimental suggestions can hide distinct faces. They never
+These suggestions never
 change session results or stored identities. Cancellation and errors
 raise without a partial result.
 
