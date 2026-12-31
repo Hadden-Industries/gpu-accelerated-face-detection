@@ -111,6 +111,75 @@ def test_winner_support_runner_below_cutoff_and_correction(tier, mode):
     assert membership(corrected)["P"] == ("a", "b", "q")
 
 
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+@pytest.mark.parametrize("p_score, expected", [
+    (.91, ("margin", "possible-repeat")),
+    (.99, ("possible-repeat",)),
+    (.85, None),
+])
+def test_possible_repeat_competes_without_automatic_attachment(mode, p_score, expected):
+    prototypes = {"P": ("a", "b"), "Q": ("c", "d")}
+    rows = {k: face(k, s) for k, s in zip("abcd", (p_score, p_score - .01, .93, .92))}
+    rows.update(q=face("scene"), reflection=face("scene"))
+    hint = Pair(first="q", second="reflection", kind="possible-repeat")
+    owner = known(prototypes, links=(("reflection", "a"),))
+    sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode, pairs=(hint,))
+    provider = session()
+    result = provider.propose(sample)
+    if expected:
+        assert result.unassigned == ("q",)
+        assert result.review["q"] == expected
+    else:
+        assert membership(result)["Q"] == ("c", "d", "q")
+        assert result.review["q"] == ("possible-repeat",)
+    assert membership(result)["P"] == ("a", "b", "reflection")
+    assert provider.propose(replace(
+        sample, rows=dict(reversed(rows.items())), pairs=(replace(hint, first="reflection", second="q"),),
+        constraints=replace(owner, memberships=owner.memberships[::-1]),
+    )) == result
+
+
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+def test_repeat_exception_is_pair_specific_after_owner_closure(mode):
+    prototypes = {"P": ("a", "b"), "Q": ("c", "d")}
+    rows = {k: face(k, s) for k, s in zip("abcd", (.91, .90, .93, .92))}
+    rows.update(q=face("scene"), reflection=face("scene"), linked=face("other"))
+    hint = Pair(first="q", second="reflection", kind="possible-repeat")
+    owner = known(prototypes, links=(("reflection", "a"), ("q", "linked")))
+    sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode, pairs=(hint,))
+    provider = session()
+    held = provider.propose(sample)
+    assert membership(held)[None] == ("linked", "q")
+    assert "margin" in held.review["linked"]
+    for constraint in (dict(rejections=(("linked", "P"),)), dict(separations=(("linked", "b"),))):
+        excluded = provider.propose(replace(sample, constraints=replace(owner, **constraint)))
+        assert membership(excluded)["Q"] == ("c", "d", "linked", "q")
+        assert excluded.review == {}
+    linked = provider.propose(replace(sample, constraints=replace(
+        owner, links=owner.links + (("linked", "b"),),
+    )))
+    assert membership(linked)["P"] == ("a", "b", "linked", "q", "reflection")
+    assert linked.review == {}
+    # A second shared pair still blocks P, even within the same original.
+    distinct = Pair(first="linked", second="reflection", kind="distinct")
+    for pairs in ((hint,), (hint, distinct)):
+        separate = provider.propose(replace(sample, rows=rows | {"linked": face("scene")}, pairs=pairs))
+        assert membership(separate)["Q"] == ("c", "d", "linked", "q")
+    repeated = provider.propose(replace(
+        sample, rows=rows | {"linked": face("scene")}, pairs=(hint, replace(distinct, kind="possible-repeat")),
+    ))
+    assert membership(repeated)[None] == ("linked", "q")
+    assert repeated.review["linked"] == ("margin", "possible-repeat")
+    other_photo = provider.propose(replace(sample, rows=rows | {"linked": face("b")}))
+    assert membership(other_photo)["Q"] == ("c", "d", "linked", "q")
+    bystander = provider.propose(replace(
+        sample, rows=rows | {"bystander": face("scene")},
+        pairs=(hint, replace(distinct, first="bystander")),
+    ))
+    assert membership(bystander)["Q"] == ("bystander", "c", "d")
+    assert "bystander" not in bystander.review
+
+
 def test_burst_and_photo_repetitions_do_not_supply_independent_support():
     keys = tuple(f"a{i}" for i in range(20))
     for burst in ("event", None, "separate"):

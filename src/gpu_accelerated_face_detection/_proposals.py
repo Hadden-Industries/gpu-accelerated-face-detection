@@ -2,6 +2,7 @@
 
 import math
 from asyncio import CancelledError as AsyncCancelledError
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -22,6 +23,7 @@ class _Core:
     blocked: set
     members: list[str] = field(default_factory=list)
     photos: set[str] = field(default_factory=set)
+    repeat_candidates: set[str] = field(default_factory=set)
     clear: list[str] = field(default_factory=list)
     weak: list[str] = field(default_factory=list)
     exemplars: tuple[str, ...] = ()
@@ -72,6 +74,7 @@ def _snapshot(request, dimensions, weights, check):
     rows = _rows(request, dimensions, check, photos)
     roots, people, blocked = decisions(request.constraints, photos, check)
     cores, vectors, review = {}, {}, {}
+    photo_counts = Counter()
     for key in sorted(rows):
         check()
         row = rows[key]
@@ -81,12 +84,14 @@ def _snapshot(request, dimensions, weights, check):
         core = cores[root]
         core.members.append(key)
         core.photos.add(row.photo)
+        photo_counts[root, row.photo] += 1
         if reason := _ineligible(row, weights):
             review[key] = {reason}
             continue
         vectors[key] = {branch: _decode(row.vectors[branch]) for branch, _ in weights}
         (core.clear if row.tier == "clear" else core.weak).append(key)
 
+    hints = Counter()
     for pair in request.pairs:
         check()
         left, right = roots[pair.first], roots[pair.second]
@@ -94,6 +99,23 @@ def _snapshot(request, dimensions, weights, check):
                 and right not in cores[left].blocked and not (left in people and right in people)):
             for key in (pair.first, pair.second):
                 review.setdefault(key, set()).add("possible-repeat")
+            if left in people:
+                left, right = right, left
+            if right in people:
+                hints[left, right] += 1
+
+    # Validated pairs are unique and share a photo. Every cross-component
+    # same-photo pair must be hinted, even after owner links expand either side.
+    for (left, right), count in hints.items():
+        check()
+        smaller = min(cores[left].photos, cores[right].photos, key=len)
+        for photo in smaller:
+            check()
+            count -= photo_counts[left, photo] * photo_counts[right, photo]
+            if count < 0:
+                break
+        if count == 0:
+            cores[left].repeat_candidates.add(people[right])
 
     known = {person: cores[root] for root, person in people.items()}
     if not isinstance(request.prototypes, Mapping):
@@ -127,7 +149,8 @@ def _winner(query, core, known, rows, score, limits, check):
     refused = set()
     for person, target in known.items():
         check()
-        if reason := core.conflict(target):
+        reason = core.conflict(target)
+        if reason and not (reason == "same-photo" and person in core.repeat_candidates):
             refused.add(reason)
             continue
         if not target.exemplars:
@@ -160,6 +183,9 @@ def _winner(query, core, known, rows, score, limits, check):
             return None, "margin"
     if support < limits["support"]:
         return None, "support"
+    # A possible repeat competes on score but still needs owner confirmation.
+    if person in core.repeat_candidates:
+        return None, "possible-repeat"
     return (known[person], Evidence(first=query, second=key, score=-negative, kind="attachment")), None
 
 
