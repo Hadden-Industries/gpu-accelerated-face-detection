@@ -18,8 +18,9 @@ to release its configuration. Each call supplies its own data.
 On success, cancellation or failure the session releases its references
 to borrowed inputs. When consuming a callback failure it detaches the
 current synchronous call from the exception, preserving earlier traceback
-history. Callers remain responsible for references their own readers,
-callbacks and tasks keep, including in stored exceptions from those tasks.
+history. Callbacks see the same active exception as a direct Python call.
+Callers own references kept by their readers, callbacks and tasks, including
+caller frames that Python links through a stored exception's `__context__`.
 
 | Method | Request | Complete result | Failure |
 | --- | --- | --- | --- |

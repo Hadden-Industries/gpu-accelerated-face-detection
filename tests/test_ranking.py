@@ -5,6 +5,7 @@ import errno
 import gc
 import math
 import struct
+import sys
 import weakref
 from asyncio import CancelledError as AsyncCancelledError
 from concurrent.futures import CancelledError
@@ -626,43 +627,93 @@ def test_cancellation_probe_failure_during_gallery_read(error, status, reason):
 
 
 @pytest.mark.parametrize("use_session", [False, True])
-def test_probe_in_caller_handler_keeps_only_caller_owned_history(use_session):
+@pytest.mark.parametrize("rows_in_handler", [False, True])
+def test_probe_in_caller_handler_keeps_only_caller_owned_history(use_session, rows_in_handler):
     class Rows(dict):
         pass
 
-    error = CancelledError()
-    cause = RuntimeError()
-    error.__cause__ = cause
+    def invoke(holder, rows):
+        if rows is None:
+            rows = Rows(request().rows)
+        if use_session:
+            assert holder.rank(request(rows=rows)).status == "cancelled"
+        else:
+            try:
+                holder[0]()
+            except CancelledError as repeated:
+                # Isolate Python's implicit link from the direct call's stack.
+                repeated.__traceback__ = None
+        return weakref.ref(rows)
 
-    def probe():
-        raise error
+    def exercise():
+        error = CancelledError()
+        cause = RuntimeError()
+        error.__cause__ = cause
 
-    holder = session(cancelled=probe) if use_session else [probe]
+        def probe():
+            raise error
 
-    def invoke():
-        rows = Rows(request().rows)
+        holder = session(cancelled=probe) if use_session else [probe]
+        rows = Rows(request().rows) if rows_in_handler else None
         try:
             raise KeyError
         except KeyError as ambient:
             prior = ambient.__traceback__
-            if use_session:
-                assert holder.rank(request(rows=rows)).status == "cancelled"
-            else:
-                try:
-                    holder[0]()
-                except CancelledError:
-                    # Strip the direct call's stack to isolate the implicit link.
-                    error.__traceback__ = None
-                assert error.__context__ is ambient
+            borrowed = invoke(holder, rows)
+            assert error.__traceback__ is None
+            assert error.__context__ is ambient
+            assert error.__cause__ is cause
             assert ambient.__traceback__ is prior
-        return weakref.ref(rows)
+            assert prior.tb_next is None
+        return holder, borrowed, weakref.ref(error)
 
-    borrowed = invoke()
+    holder, borrowed, retained = exercise()
     gc.collect()
-    assert (borrowed() is None) is use_session
-    assert error.__cause__ is cause
-    if use_session:
-        assert error.__context__ is None
+    assert retained() is not None
+    assert (borrowed() is not None) is rows_in_handler
+    del holder
+    gc.collect()
+    assert retained() is None and borrowed() is None
+
+
+@pytest.mark.parametrize("use_session", [False, True])
+@pytest.mark.parametrize("kind", [CancelledError, AsyncCancelledError, MemoryError])
+def test_probe_bare_raise_uses_caller_exception(use_session, kind):
+    seen = []
+
+    def probe():
+        seen.append(sys.exception())
+        raise
+
+    try:
+        raise kind
+    except kind as ambient:
+        prior = ambient.__traceback__
+        if use_session:
+            result = session(cancelled=probe).rank(request())
+            assert result.status == ("resource-limit" if kind is MemoryError else "cancelled")
+            assert ambient.__traceback__ is prior
+        else:
+            with pytest.raises(kind) as caught:
+                probe()
+            assert caught.value is ambient
+        assert seen == [ambient]
+
+
+@pytest.mark.parametrize("use_session", [False, True])
+def test_probe_interrupt_keeps_caller_context(use_session):
+    def probe():
+        raise KeyboardInterrupt
+
+    try:
+        raise OSError
+    except OSError as ambient:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            if use_session:
+                session(cancelled=probe).rank(request())
+            else:
+                probe()
+        assert caught.value.__context__ is ambient
 
 
 @pytest.mark.parametrize("use_session", [False, True])

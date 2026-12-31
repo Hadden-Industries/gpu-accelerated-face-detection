@@ -4,7 +4,6 @@ import errno
 import hashlib
 import math
 import struct
-import sys
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
@@ -352,18 +351,13 @@ class _ParentResourceLimit(Exception):
     """The supplier hit a non-memory resource limit in this process."""
 
 
-class _Boundary(Exception):
-    """Private exception context for callbacks invoked during a caller handler."""
-
-
-def _release_tracebacks(error: BaseException, marker: _Boundary | None = None) -> None:
+def _release_tracebacks(error: BaseException) -> None:
     """Drop synchronous prefixes rooted at this handler, preserving previous uses.
 
     A detached task's own frames are its supplier's history. Neither package
     membership nor references to the same objects establish call ownership.
     """
     traceback = BaseException.__traceback__
-    context = BaseException.__context__
     head = traceback.__get__(error)
     if head is None:
         return
@@ -384,9 +378,7 @@ def _release_tracebacks(error: BaseException, marker: _Boundary | None = None) -
                 break
             node = node.tb_next
         traceback.__set__(current, node)
-        if marker is not None and context.__get__(current) is marker:
-            context.__set__(current, None)
-        for link in (BaseException.__cause__, context):
+        for link in (BaseException.__cause__, BaseException.__context__):
             related = link.__get__(current)
             if related is not None:
                 pending.append(related)
@@ -395,33 +387,12 @@ def _release_tracebacks(error: BaseException, marker: _Boundary | None = None) -
 
 
 def _invoke(callback, *args, probe=False):
-    """Keep supplier exceptions out of resumable computation and caller handlers."""
-    active = sys.exception()
-    if active is None:
-        return _call_supplier(callback, args, probe, None)
-    previous = BaseException.__context__.__get__(active)
-    # Python otherwise attaches the caller's active exception (including its
-    # entire stack) to an error held indefinitely by a session callback.
+    """Call directly so bare raise and implicit chaining see the caller's handler."""
     try:
-        raise _Boundary
-    except _Boundary as marker:
-        marker.__traceback__ = marker.__context__ = None
-        return _call_supplier(callback, args, probe, marker, active, previous)
-
-
-def _call_supplier(callback, args, probe, marker, active=None, previous=None):
-    """Translate while the exact supplier invocation is still on the stack."""
-    try:
-        try:
-            result = callback(*args)
-            return bool(result) if probe else result
-        finally:
-            # Python normally skips self-chaining on a re-raise. Undo only
-            # our marker's substitution, even if the supplier caught the error.
-            if active is not None and BaseException.__context__.__get__(active) is marker:
-                BaseException.__context__.__set__(active, previous)
+        result = callback(*args)
+        return bool(result) if probe else result
     except (Exception, AsyncCancelledError) as error:
-        _release_tracebacks(error, marker)
+        _release_tracebacks(error)
         resource = _resource_kind(error)
         dependency = None if probe else _dependency_kind(error)
         if isinstance(error, (CancelledError, AsyncCancelledError)):
@@ -436,7 +407,7 @@ def _call_supplier(callback, args, probe, marker, active=None, previous=None):
             signal = FileNotFoundError
         else:
             signal = RuntimeError
-    # Outside the handler, so the fresh signal cannot chain back to the supplier.
+    # Leave this handler before raising the bounded signal to avoid adding a chain.
     raise signal
 
 
