@@ -119,28 +119,33 @@ def _compare(request, vectors, rows, blocked, policy, block_size, check, binding
     start = 0
     while start < len(candidates):
         stop = min(start + block_size, len(candidates))
+        width = stop - start
         check()
+        scores = None
         try:
             scores = _score_block(candidates, start, stop, branches, check)
-        except (MemoryError, OSError) as error:
-            if _resource_kind(error) != "memory" or stop - start == 1:
-                raise
-            # Retry only uncredited work. Shrink the actual remaining width.
-            block_size = (stop - start) // 2
-            continue
-        if len(scores) != stop - start:
-            raise ValueError
-        for index, score in enumerate(scores, start):
-            check()
-            if type(score) is not float or not math.isfinite(score):
+            if len(scores) != width:
                 raise ValueError
-            if score >= cutoff:
-                key, row = candidates[index]
-                passing.append((row.photo, key, score))
-                if score > best.get(row.photo, -math.inf):
-                    best[row.photo] = score
-        start = stop
-        del scores
+            for score in scores:
+                check()
+                if type(score) is not float or not math.isfinite(score):
+                    raise ValueError
+                # Prepare the cursor before committing the match. Updating the
+                # maximum is safe to repeat if the append runs out of memory.
+                next_start = start + 1
+                if score >= cutoff:
+                    key, row = candidates[start]
+                    if score > best.get(row.photo, -math.inf):
+                        best[row.photo] = score
+                    passing.append((row.photo, key, score))
+                start = next_start
+        except (MemoryError, OSError) as error:
+            if _resource_kind(error) != "memory" or width == 1:
+                raise
+            # Even the final unfinished face can benefit from a smaller buffer.
+            block_size = width // 2
+        finally:
+            del scores
 
     coverage = Coverage(
         total=len(rows), excluded=excluded, ineligible=len(ineligible),

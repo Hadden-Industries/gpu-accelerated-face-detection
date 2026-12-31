@@ -1,7 +1,10 @@
 """Independent face-compute/1 gallery fixtures with no models or image data."""
 
+import errno
 import math
 import struct
+import weakref
+from concurrent.futures import CancelledError
 from dataclasses import replace
 
 import pytest
@@ -499,6 +502,73 @@ def test_late_pressure_keeps_the_prefix_and_retries_only_the_failed_range(monkey
     result = session(block_size=2).rank(request())
     assert attempts == [(0, 2), (2, 4), (2, 3), (3, 4)]
     assert [m.observation for h in result.hits for m in h.matches] == ["b1", "b2", "c1", "d1"]
+
+
+@pytest.mark.parametrize("index, access, error, status", [
+    (2, 1, MemoryError, "ok"),
+    (3, 3, MemoryError, "ok"),
+    (3, 3, lambda: OSError(errno.ENOMEM, "private"), "ok"),
+    (3, 3, lambda: OSError(0, "private", None, 1455), "ok"),
+    (3, 1, MemoryError, "resource-limit"),
+    (3, 3, lambda: OSError(errno.EIO, "private"), "failed"),
+    (3, 3, CancelledError, "cancelled"),
+])
+def test_reduction_pressure_resumes_at_first_unfinished_face(monkeypatch, index, access, error, status):
+    from gpu_accelerated_face_detection import _ranking
+
+    sample = request()
+    control = session(block_size=2).rank(sample)
+    assert [m.observation for h in control.hits for m in h.matches] == ["b1", "b2", "c1", "d1"]
+    actual = _ranking._score_block
+    photo = GalleryRow.photo
+    attempts = []
+    faults = []
+    released = []
+    previous = None
+
+    class Scores(list):
+        pass
+
+    def observe(candidates, start, stop, branches, check):
+        nonlocal previous
+        if previous is not None:
+            released.append(previous() is None)
+        attempts.append((start, stop))
+        scores = Scores(actual(candidates, start, stop, branches, check))
+        previous = weakref.ref(scores)
+        if start <= index < stop and (not faults or status == "resource-limit"):
+            target = candidates[index][1]
+            reads = 0
+
+            # Interrupt the real reducer before either write or between the two
+            # writes (best score and supporting match), without exhausting RAM.
+            def interrupt(row):
+                nonlocal reads
+                if row is target:
+                    reads += 1
+                    if reads == access:
+                        faults.append((start, stop))
+                        raise error()
+                return photo.__get__(row)
+
+            monkeypatch.setattr(GalleryRow, "photo", property(interrupt))
+        return scores
+
+    monkeypatch.setattr(_ranking, "_score_block", observe)
+    result = session(block_size=2).rank(sample)
+    assert faults and faults[0] == (2, 4)
+    assert result.status == status
+    assert all(released)
+    if status == "ok":
+        assert attempts == [(0, 2), (2, 4)] + [(i, i + 1) for i in range(index, 4)]
+        assert result == control
+    else:
+        assert not hasattr(result, "hits")
+        if status == "resource-limit":
+            assert faults == [(2, 4), (3, 4)]
+            assert attempts == [(0, 2), (2, 4), (3, 4)]
+        else:
+            assert attempts == [(0, 2), (2, 4)]
 
 
 def test_cutoff_is_optional_and_applies_to_supporting_faces_individually():
