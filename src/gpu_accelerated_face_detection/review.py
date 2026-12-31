@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ._detection import _merge, association_groups
-from ._session import _observations, _pixels, _release_tracebacks
+from ._session import _observations, _pixels, _release_tracebacks, _resource_kind
 from .analysis import AnalyzeRequest, Observation
 
 if TYPE_CHECKING:
@@ -101,6 +101,10 @@ def _isolated_groups(faces, original, sources, check):
     Give the sweep unique row IDs so it also finds same-pass competitors.
     Count agreeing edges instead of materializing a dense adjacency matrix.
     """
+    # Fused anchors can conceal other passes. Only a single real source rules out every pair.
+    if not sources or all(ids == sources["0"] and len(ids) == 1 for ids in sources.values()):
+        return
+
     from networkx.utils import UnionFind
     from ._association import _overlapping_pairs
 
@@ -199,7 +203,7 @@ def _attempt(
         _release_tracebacks(error)
         if isinstance(error, (CancelledError, AsyncCancelledError)):
             return CancelledError
-        if isinstance(error, MemoryError):
+        if _resource_kind(error) == "memory":
             return MemoryError
         if isinstance(error, ValueError):
             return ValueError

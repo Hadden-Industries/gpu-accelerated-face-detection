@@ -325,6 +325,46 @@ def test_review_preserves_adjacent_faces_reflections_and_uncertain_offsets(other
     assert len(result.visible) == 2 and len(detector.calls) == 2
 
 
+def test_review_single_source_skips_sweep_but_mixed_passes_check_competitors(monkeypatch):
+    from gpu_accelerated_face_detection import review
+
+    comparisons = 0
+    relation = review._relation
+
+    def compare(first, second):
+        nonlocal comparisons
+        comparisons += 1
+        return relation(first, second)
+
+    monkeypatch.setattr(review, "_relation", compare)
+    pixels = memoryview(bytes(1280*800*3))
+    detector = Detector([review_row(missing=True)]*1000, [])
+    result = review.inspect_frame(review_reference(detector), 1280, 800, pixels, small_edge=640)
+    assert len(result.visible) == 1000 and comparisons == 0
+
+    # The first row fuses two passes but both published anchors come from the first.
+    detector = Detector([review_row(score=.95), review_row(side=160)], [review_row(scale=.5)])
+    result = review.inspect_frame(review_reference(detector), 1280, 800, pixels, small_edge=640)
+    assert result.sources == {"0": {0, 1000000}, "1": {0}}
+    assert len(result.visible) == 2 and comparisons == 1
+
+
+@pytest.mark.parametrize("code,expected", [(None, MemoryError), (1455, MemoryError), (5, RuntimeError)])
+def test_review_parent_pipe_failure(monkeypatch, code, expected):
+    from unittest.mock import MagicMock
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    child = MagicMock()
+    error = OSError(errno.ENOMEM, "private") if code is None else OSError(0, "private", None, code)
+    child.communicate.side_effect = [error, (b"", None)]
+    monkeypatch.setattr(subprocess, "Popen", MagicMock(return_value=child))
+    detector = Detector([review_row(1000, scale=.8)]*4, [review_row(1000)]*4, [review_row(280)]*4)
+    with pytest.raises(expected) as caught:
+        inspect_frame(review_reference(detector), 2000, 1000, memoryview(bytes(2000*1000*3)))
+    assert child.communicate.call_count == 2
+    assert not caught.value.args and caught.value.__context__ is None
+
+
 def test_review_same_pass_and_shared_fused_view_are_never_suppressed():
     from gpu_accelerated_face_detection.review import inspect_frame
 
