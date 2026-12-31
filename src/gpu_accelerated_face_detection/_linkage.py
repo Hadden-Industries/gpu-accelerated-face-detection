@@ -191,8 +191,11 @@ def _estimates(batches, means, weights, check):
     return sorted(estimates)
 
 
-def _direct_minimum(batches, estimates, guard, score, check):
+def _direct_minimum(edge, estimates, guard, score, check, keys, reuse):
     """Only omit a reduction when it cannot lower the direct minimum."""
+    if reuse and reuse.margins:
+        return reuse.minimum(edge)
+    batches = tuple(keys.bursts[core] for core in edge)
     minimum = math.inf
     for estimate, side in estimates:
         if estimate - guard > minimum:
@@ -206,6 +209,8 @@ def _direct_minimum(batches, estimates, guard, score, check):
                 check()
                 if event not in other:
                     first.append(batch)
+        if reuse and reuse.expand(first, second, score, check):
+            return reuse.minimum(edge)
         minimum = min(minimum, _linkage(first, second, score, check))
     return minimum
 
@@ -213,22 +218,30 @@ def _direct_minimum(batches, estimates, guard, score, check):
 def _uniform_linkage(left, right, dot, check):
     """Sum rounded burst-pair means exactly, retaining one-event deductions."""
     numerator, denominator = dot.as_integer_ratio()
+
+    def mean(a, b):
+        pairs = a * b
+        # Reproduce the inner fsum rounding before division.
+        return (numerator * pairs / denominator) / pairs
+
+    return _margins(left, right, mean, check)
+
+
+def _margins(left, right, pair_mean, check):
+    """Keep exact sums of rounded means per event shape until outer rounding."""
     total = Fraction()
     rows, columns = Counter(), Counter()
     for a, first_count in left.items():
         for b, second_count in right.items():
             check()
-            pairs = a * b
-            # Reproduce the inner fsum rounding before division. Delay the
-            # outer rounding until the requested events have been removed.
-            mean = Fraction((numerator * pairs / denominator) / pairs)
+            mean = Fraction(pair_mean(a, b))
             rows[a] += mean * second_count
             columns[b] += mean * first_count
             total += mean * (first_count * second_count)
     return total, (rows, columns)
 
 
-def _uniform_minimum(left, right, total, deductions, check):
+def _minimum(left, right, total, deductions, check, token):
     """Subtract shared events from just one side per supported orientation."""
     minimum = float(total) / (len(left) * len(right))
     shared = _shared(left, right, check)
@@ -239,7 +252,7 @@ def _uniform_minimum(left, right, total, deductions, check):
                 independent = total
                 for event in shared:
                     check()
-                    independent -= costs[len(own[event])]
+                    independent -= costs[token(own[event])]
                 minimum = min(minimum, float(independent) / (count * len(other)))
     return minimum
 
@@ -273,7 +286,7 @@ def _score_uniform(contenders, floor, uniform, bursts, score, exact, check):
         for left, right in edges:
             check()
             costs = deductions if tokens[left] <= tokens[right] else deductions[::-1]
-            exact[left, right] = _uniform_minimum(bursts[left], bursts[right], total, costs, check)
+            exact[left, right] = _minimum(bursts[left], bursts[right], total, costs, check, len)
 
 
 class _ReductionKeys:
@@ -293,7 +306,8 @@ class _ReductionKeys:
         self.shapes = {}
         self.tokens = {}
 
-    def _endpoint(self, core, shared):
+    def token(self, core):
+        """Intern a full histogram independently of which events overlap."""
         if core not in self.tokens:
             events = self.events[core] = {}
             for event, batch in self.bursts[core].items():
@@ -305,6 +319,9 @@ class _ReductionKeys:
                 events[event] = self.event_shapes.setdefault(batch_shape, len(self.event_shapes))
             shape = frozenset(Counter(events.values()).items())
             self.tokens[core] = self.shapes.setdefault(shape, len(self.shapes))
+        return self.tokens[core]
+
+    def _endpoint(self, core, shared):
         dropped = Counter()
         for event in shared:
             self.check()
@@ -324,36 +341,94 @@ class _ReductionKeys:
         return frozenset((self._endpoint(left, shared), self._endpoint(right, shared)))
 
 
-def _score_buckets(contenders, floor, bounds, exact, check):
-    """Keep variable-size overlap keys for only one common endpoint at a time.
+class _SharedLinkage:
+    """Amortize direct reductions for one unordered pair of full shapes.
 
-    Each shared set fits in its distinct opposite core, so all deductions
-    in one bucket together fit in linear space. Disjoint keys have fixed size.
+    Small independent subsets may prune the full comparison entirely.
+    Build margins only once the requested dots would pay for a full pass.
+    """
+
+    def __init__(self, left, right, keys):
+        self.keys = keys
+        self.cores = left, right
+        self.remaining = len(left.clear) * len(right.clear)
+        self.margins = None
+
+    def expand(self, first, second, score, check):
+        """Charge only surviving comparisons, skipping cached reductions."""
+        self.remaining -= sum(map(len, first)) * sum(map(len, second))
+        if self.remaining > 0:
+            return False
+
+        samples, counts = [], []
+        for core in self.cores:
+            events = self.keys.events[core]
+            counts.append(Counter(events.values()))
+            batches = {}
+            for event, token in events.items():
+                check()
+                batches[token] = self.keys.bursts[core][event]
+            samples.append(batches)
+
+        def mean(a, b):
+            return _pair_mean(samples[0][a], samples[1][b], score, check)
+
+        self.margins = _margins(*counts, mean, check)
+        return True
+
+    def minimum(self, edge):
+        """Align deductions with the stored endpoint order, even after ID swaps."""
+        left, right = edge
+        if self.keys.tokens[left] != self.keys.tokens[self.cores[0]]:
+            left, right = right, left
+        return _minimum(self.keys.events[left], self.keys.events[right], *self.margins,
+                        self.keys.check, token=lambda value: value)
+
+
+def _score_buckets(contenders, floor, bounds, exact, keys, check):
+    """Share margins across full shapes and overlap keys per common endpoint.
+
+    Within an overlap bucket each shared set fits in its distinct opposite
+    core, so all deductions together fit in linear space. Disjoint keys
+    have fixed size and need only the ordinary direct result cache.
     """
     buckets = {}
     for left, right, upper in contenders:
         check()
         if upper < floor:
             continue
-        common = None
-        if (left, right) not in exact and len(bounds[left, right]) > 1:
-            # A growing burst can be expensive even with very few events.
-            common = left if len(left.clear) >= len(right.clear) else right
-        buckets.setdefault(common, []).append((left, right, upper))
-    return buckets.values()
+        shape = common = None
+        if (left, right) not in exact:
+            shape = tuple(sorted((keys.token(left), keys.token(right))))
+            if len(bounds[left, right]) > 1:
+                common = left if len(left.clear) >= len(right.clear) else right
+        buckets.setdefault(shape, {}).setdefault(common, []).append((left, right, upper))
+    for groups in buckets.values():
+        check()
+        reuse = None
+        first = next(iter(groups.values()))
+        if len(groups) > 1 or (None not in groups and len(first) > 1):
+            left, right, _ = first[0]
+            reuse = _SharedLinkage(left, right, keys)
+        for edges in groups.values():
+            yield edges, reuse
 
 
-def _linkage(left, right, score, check):
-    """Stream direct reference dots in two reductions, including nonedges."""
-    def pairs(first, second):
+def _pair_mean(first, second, score, check):
+    """Round the sum of direct dots before dividing by the observation count."""
+    def pairs():
         for a in first:
             for b in second:
                 check()
                 yield score(a, b)
 
+    return math.fsum(pairs()) / (len(first) * len(second))
+
+
+def _linkage(left, right, score, check):
+    """Stream direct reference dots in two reductions, including nonedges."""
     return math.fsum(
-        math.fsum(pairs(first, second)) / (len(first) * len(second))
-        for first in left for second in right
+        _pair_mean(first, second, score, check) for first in left for second in right
     ) / (len(left) * len(right))
 
 
@@ -420,7 +495,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         _score_uniform(contenders, floor, uniform, bursts, score, exact, check)
         keys = _ReductionKeys(bursts, contributing, check)
         best = None
-        for bucket in _score_buckets(contenders, floor, bounds, exact, check):
+        for bucket, reuse in _score_buckets(contenders, floor, bounds, exact, keys, check):
             scores = {}
             for left, right, upper in bucket:
                 check()
@@ -431,7 +506,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
                     key = keys.key(left, right, estimates)
                     if key not in scores:
                         scores[key] = _direct_minimum(
-                            (bursts[left], bursts[right]), estimates, guard, score, check,
+                            (left, right), estimates, guard, score, check, keys, reuse,
                         )
                     exact[left, right] = scores[key]
                 value = exact[left, right]

@@ -420,6 +420,57 @@ def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, rep
     assert missing.review == {"0": ("missing-branch",)}
 
 
+@pytest.mark.parametrize("anchor, variation", [
+    (1., False), (1., True), (1 - 2**-20, False), (1 - 2**-19, False),
+])
+def test_equivalent_alternatives_with_distinct_shared_events(monkeypatch, anchor, variation):
+    from gpu_accelerated_face_detection import _proposals
+
+    size = 64
+    scale = 1 - 2**-20
+    # A weaker anchor makes the independent mean win. Keep free-to-free
+    # matches below the anchor as well, so the same nominations survive.
+    alternative = scale - 2**-18 if anchor < scale else scale
+    vectors = {"a": (anchor, 0.)}
+    links = []
+    outside = []
+    for i in range(1, size + 1):
+        fixed, free = f"b{i:03}", f"c{i:03}"
+        vectors[fixed] = (scale, i * 2**-19)
+        vectors[free] = (alternative, 2**-32 if variation and i == size else 0.)
+        links.append(("a", fixed))
+        outside.append(free)
+    rows = {k: replace(face(k), burst=k[1:] or k, vectors={"x": struct.pack("<ff", *v)})
+            for k, v in vectors.items()}
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    owner = gallery.Constraints(links=tuple(links))
+    result = session().propose(request(rows, constraints=owner))
+    assert partition(result) == {tuple(sorted(rows))}
+    if variation:
+        outside.insert(0, outside.pop())
+    batches = {rows[k].burst: [vectors[k]] for k in ("a", *(b for _, b in links))}
+    assert [item.second for item in result.groups[0].scores] == outside
+    for item in result.groups[0].scores:
+        vector = vectors[item.second]
+        shared = rows[item.second].burst
+        means = {event: math.fsum(math.sumprod(v, vector) for v in batch) / len(batch)
+                 for event, batch in batches.items()}
+        full = math.fsum(means.values()) / len(means)
+        del means[shared]
+        independent = math.fsum(means.values()) / len(means)
+        assert item.score == min(full, independent)
+        batches[shared].append(vector)
+    assert 0 < calls <= 2 * len(rows)**2
+
+
 @pytest.mark.parametrize("winner, other", [("c", "d"), ("d", "c")])
 @pytest.mark.parametrize("close", [False, True])
 def test_equal_overlap_counts_keep_distinct_dropped_vectors(winner, other, close):
