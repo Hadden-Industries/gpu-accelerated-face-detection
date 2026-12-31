@@ -1,16 +1,17 @@
-"""Reversible frame-local duplicate suggestions for a prepared reference adapter."""
+"""Frame-local duplicate suggestions and exploratory reference quality cues."""
 
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Mapping
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from math import ceil, floor
+from sys import maxsize
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ._detection import _merge, association_groups
-from ._session import _observations, _pixels, _release_tracebacks, _resource_kind
-from .analysis import AnalyzeRequest, Observation
+from ._session import _observations, _pixels, _release_tracebacks, _resource_kind, _validate_measurements
+from .analysis import AnalyzeRequest, Observation, QualityCues
 
 if TYPE_CHECKING:
     from ._reference import Reference
@@ -29,6 +30,60 @@ class FrameReview:
     visible: Mapping[str, Observation]
     suppressed: Mapping[str, str]
     reasons: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class QualityAssessment:
+    """Detached reference measurements and ordered review cautions.
+
+    The short side is in upright pixels. Missing aligned measurements
+    produce both cues=None and a missing-cues flag. An empty tuple
+    gives no guarantee of reliable recognition or a particular tier.
+    """
+
+    short_side: float
+    score: float
+    cues: QualityCues | None
+    flags: tuple[str, ...]
+
+
+def assess_quality(observation: Observation) -> QualityAssessment:
+    """Describe a validated reference observation without consulting embeddings.
+
+    Raise ValueError for malformed measurements. Only the original frame
+    validator can check the actual image bounds. These exploratory cutoffs
+    assume the unchanged SFace reference crop and do not determine identity.
+    """
+    # A flat RGB8 buffer cannot exceed the platform index limit.
+    try:
+        _validate_measurements(observation, maxsize, maxsize)
+    except OverflowError:
+        raise ValueError from None
+    if not 0 <= observation.score <= 1:
+        raise ValueError
+
+    side = _short_side(observation)
+    flags = []
+    if side < 64:
+        flags.append("small-face")
+    cues = observation.cues
+    if cues is None:
+        flags.append("missing-cues")
+    else:
+        cues = replace(cues)
+        if cues.eye_distance < 32:
+            flags.append("small-eye-distance")
+        if abs(cues.roll_degrees) > 15:
+            flags.append("high-roll")
+        if cues.mean_luma < 50:
+            flags.append("dark")
+        elif cues.mean_luma > 210:
+            flags.append("bright")
+        if cues.laplacian_variance < 80:
+            flags.append("low-detail")
+    if observation.score < .80:
+        flags.append("weak-detection")
+    return QualityAssessment(side, observation.score, cues, tuple(flags))
 
 
 def _passes(reference, image, small_edge):

@@ -20,6 +20,23 @@ key mapping `suppressed` to undo or audit a suggestion. Keys are local to
 one run. These experimental suggestions never change session results or
 stored identities. Cancellation and errors raise without a partial result.
 
+For a `FrameReview` named `frame`, inspect every detection, including hidden ones.
+
+```python
+from gpu_accelerated_face_detection.review import assess_quality
+
+quality = {key: assess_quality(face) for key, face in frame.observations.items()}
+```
+
+Each summary keeps the box short side, detector score and original measurements.
+Missing measurements give `cues=None` and `missing-cues`. An empty `flags` tuple
+means no measured caution. Exploratory flags cover a short side below 64 px,
+eye separation below 32 px, absolute eye-line roll above 15°, mean luma outside
+50–210 and Laplacian variance below 80. The last two assume the unchanged
+112×112 SFace reference crop. A score below 0.80 separately flags weak detection.
+Roll is only a proxy. Other pose and occlusion remain unknown. These flags
+never exclude detections, change tiers, rank matches or establish identity.
+
 ## Run the synthetic checks
 
 Use a fresh Windows x64 CPython 3.15.3 environment. With the verified wheel

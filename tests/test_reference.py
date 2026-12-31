@@ -127,6 +127,68 @@ def review_reference(detector, check=lambda: None):
                    minimum_iou=.7, point_tolerance=.08)._reference
 
 
+def quality_face(**changes):
+    cues = analysis.QualityCues(eye_distance=32, roll_degrees=-15, mean_luma=50, laplacian_variance=80)
+    return replace(analysis.Observation(
+        box=(10, 5, 74, 90), landmarks=((25, 30), (57, 30), (41, 45), (29, 65), (53, 65)),
+        score=.8, tier="uncertain", cues=cues, vectors={}, missing={"xy": "unavailable"},
+    ), **changes)
+
+
+@pytest.mark.parametrize("tier", ["clear", "weak", "uncertain", "unusable"])
+def test_review_quality_boundaries_and_detachment(tier):
+    from dataclasses import FrozenInstanceError
+    from gpu_accelerated_face_detection.review import assess_quality
+
+    face = quality_face(tier=tier)
+    summary = assess_quality(face)
+    assert (summary.short_side, summary.score, summary.flags) == (64, .8, ())
+    assert summary.cues == face.cues and summary.cues is not face.cues
+    assert face == quality_face(tier=tier)
+    with pytest.raises(FrozenInstanceError):
+        summary.flags = ()
+    upper = replace(face.cues, roll_degrees=15, mean_luma=210)
+    assert assess_quality(replace(face, cues=upper)).flags == ()
+
+
+def test_review_quality_independent_cautions_without_vector_access(monkeypatch):
+    from gpu_accelerated_face_detection import _session
+    from gpu_accelerated_face_detection.review import assess_quality
+
+    def unexpected(*args):
+        pytest.fail("Quality review must not validate evidence mappings")
+
+    monkeypatch.setattr(_session, "_vectors", unexpected)
+    monkeypatch.setattr(_session, "_snapshot", unexpected)
+    face = quality_face(box=(0, 5, 80, 68), score=.79)
+    cues = analysis.QualityCues(eye_distance=31, roll_degrees=-16, mean_luma=49, laplacian_variance=79)
+    assert assess_quality(replace(face, cues=cues)).flags == (
+        "small-face", "small-eye-distance", "high-roll", "dark", "low-detail", "weak-detection",
+    )
+    bright = replace(face.cues, mean_luma=211, roll_degrees=16)
+    assert assess_quality(quality_face(cues=bright)).flags == ("high-roll", "bright")
+    for points in (face.landmarks, None):
+        summary = assess_quality(replace(face, landmarks=points, cues=None))
+        assert summary.cues is None
+        assert summary.flags == ("small-face", "missing-cues", "weak-detection")
+
+
+@pytest.mark.parametrize("changes", [
+    {"box": (0, 0, math.inf, 80)}, {"box": (5, 0, 5, 80)}, {"landmarks": None},
+    {"score": math.nan}, {"score": "private"}, {"score": 1.1}, {"cues": "private"},
+    {"box": (False, 0, 64, 64)}, {"score": 10**400},
+    *({"cues": replace(quality_face().cues, **{name: value})} for name, value in (
+        ("eye_distance", 0), ("roll_degrees", 91), ("mean_luma", 256),
+        ("laplacian_variance", -1), ("mean_luma", math.nan), ("eye_distance", "private"),
+    )),
+])
+def test_review_quality_rejects_invalid_measurements(changes):
+    from gpu_accelerated_face_detection.review import assess_quality
+
+    with pytest.raises(ValueError):
+        assess_quality(quality_face(**changes))
+
+
 @pytest.mark.parametrize("offset", [50, 56])
 def test_review_uses_published_geometry_without_tiles(offset):
     from gpu_accelerated_face_detection.review import inspect_frame

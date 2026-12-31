@@ -211,10 +211,8 @@ def _reembed(
     return result
 
 
-def _observation(
-    face: Observation, width: int, height: int, dimensions: dict[str, int],
-) -> Observation:
-    """Validate one detection and detach its mappings from adapter scratch."""
+def _validate_measurements(face: Observation, width: int, height: int) -> None:
+    """Check detection geometry and quality independently of vector evidence."""
     if (
         type(face) is not Observation or not _finite(face.score)
         or not _valid_tier(face.tier)
@@ -230,6 +228,13 @@ def _observation(
         or not 0 <= cues.mean_luma <= 255 or cues.laplacian_variance < 0
     ):
         raise ValueError
+
+
+def _observation(
+    face: Observation, width: int, height: int, dimensions: dict[str, int],
+) -> Observation:
+    """Validate one detection and detach its mappings from adapter scratch."""
+    _validate_measurements(face, width, height)
     vectors = _vectors(face.vectors, dimensions)
     missing = _snapshot(face.missing, dimensions)
     if vectors.keys() & missing.keys() or vectors.keys() | missing.keys() != dimensions.keys():
