@@ -3,6 +3,7 @@
 import heapq
 import math
 from collections import Counter
+from fractions import Fraction
 
 from ._ranking import _dot
 from .gallery import Evidence
@@ -98,26 +99,55 @@ def _mean(bursts, vectors, weights, check):
     return result
 
 
-def _comparisons(left, right, check):
+def _comparisons(left, right, check, sizes=None):
     """Keep the full comparison and count shared events on one side at a time.
 
     Every available orientation must support the join. With no independent
     event on either side there is no supported comparison. Unknown events
     have observation-specific keys, so only reliable events can overlap.
     """
-    if left.keys().isdisjoint(right.keys()):
-        yield left.values(), right.values()
+    # Uniform cores need only the number of bursts of each size. Reuse
+    # the full histograms and discount shared events on just one side.
+    full = sizes or (left.values(), right.values())
+    shared = left.keys() & right.keys()
+    if not shared:
+        yield full
         return
-    for own, other in ((left, right), (right, left)):
-        independent = []
-        for event, batch in own.items():
+    for side, own in enumerate((left, right)):
+        if len(own) == len(shared):
+            continue
+        if sizes:
+            independent = sizes[side].copy()
+            for event in shared:
+                check()
+                size = len(own[event])
+                independent[size] -= 1
+                if not independent[size]:
+                    del independent[size]
+        else:
+            independent = []
+            for event, batch in own.items():
+                check()
+                if event not in shared:
+                    independent.append(batch)
+        yield independent, full[1 - side]
+    if len(shared) < max(len(left), len(right)):
+        yield full
+
+
+def _uniform_linkage(left, right, dot, check):
+    """Reproduce both fsum/divide steps for one dot and two size histograms."""
+    numerator, denominator = dot.as_integer_ratio()
+    total = Fraction()
+    for a, first_count in left.items():
+        for b, second_count in right.items():
             check()
-            if event not in other:
-                independent.append(batch)
-        if independent:
-            yield independent, other.values()
-    if left.keys() != right.keys():
-        yield left.values(), right.values()
+            pairs = a * b
+            # Round the exact repeated sum before dividing. Weight each
+            # rounded mean exactly until the outer fsum would round it.
+            mean = (numerator * pairs / denominator) / pairs
+            total += Fraction(mean) * (first_count * second_count)
+    return float(total) / (left.total() * right.total())
 
 
 def _linkage(left, right, score, check):
@@ -165,9 +195,10 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     uniform = {}
     for core in cores:
         check()
-        uniform[core] = len(core.clear) == len(bursts[core]) and all(
+        identical = all(
             contributing[key] == contributing[core.clear[0]] for key in core.clear
         )
+        uniform[core] = Counter(map(len, bursts[core].values())) if identical else None
     while edges:
         contenders = []
         floor = cutoff
@@ -192,16 +223,14 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             if upper < floor:
                 continue
             if (left, right) not in exact:
-                values = []
-                for first, second in _comparisons(bursts[left], bursts[right], check):
-                    if not (uniform[left] and uniform[right]):
-                        values.append(_linkage(first, second, score, check))
-                        continue
-                    # Identical stored vectors from distinct events can
-                    # produce a star of tied edges. Sum the repeated dot
-                    # by multiplication, preserving both rounding steps.
-                    count = len(first) * len(second)
-                    values.append(score(left.clear[0], right.clear[0]) * count / count)
+                if uniform[left] and uniform[right]:
+                    dot = score(left.clear[0], right.clear[0])
+                    sizes = uniform[left], uniform[right]
+                    comparisons = _comparisons(bursts[left], bursts[right], check, sizes)
+                    values = (_uniform_linkage(a, b, dot, check) for a, b in comparisons)
+                else:
+                    comparisons = _comparisons(bursts[left], bursts[right], check)
+                    values = (_linkage(a, b, score, check) for a, b in comparisons)
                 exact[left, right] = min(values, default=-math.inf)
             value = exact[left, right]
             order = (-value, left.clear[0], right.clear[0])
@@ -224,7 +253,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         del means[right]
         del bursts[right]
         bursts[left] = _bursts(left.clear, rows, check)
-        uniform[left] = identical and len(left.clear) == len(bursts[left])
+        uniform[left] = Counter(map(len, bursts[left].values())) if identical else None
         means[left] = _mean(bursts[left], vectors, weights, check)
         updated = set()
         for a, b in edges:

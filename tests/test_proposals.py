@@ -268,8 +268,8 @@ def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wi
         assert tuple(sorted(winner)) in partition(result)
 
 
-@pytest.mark.parametrize("linked", [False, True])
-def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, linked):
+@pytest.mark.parametrize("linked, repeated", [(False, False), (True, False), (True, True)])
+def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, linked, repeated):
     from gpu_accelerated_face_detection import _proposals
 
     provider = package.open_gallery_reference(
@@ -278,8 +278,10 @@ def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, link
     )
     size = 64
     rows = {str(i): replace(face(str(i)), vectors={
-        "x": face("x").vectors["x"], "y": face("y", i / size).vectors["x"],
+        "x": struct.pack("<ff", 1., -0. if i % 2 else 0.), "y": face("y", i / size).vectors["x"],
     }) for i in range(size)}
+    if repeated:
+        rows["1"] = replace(rows["1"], burst="0")
     owner = gallery.Constraints(links=(("0", "1"),) if linked else ())
     direct = _proposals._dot
     calls = 0
@@ -294,10 +296,42 @@ def test_zero_weight_variation_keeps_uniform_linkage_quadratic(monkeypatch, link
     assert partition(result) == {tuple(sorted(rows))}
     assert all(item.score == 1. for item in result.groups[0].scores)
     assert calls <= 2 * size**2
+    constant = {key: replace(row, vectors=rows["0"].vectors) for key, row in rows.items()}
+    calls = 0
+    assert provider.propose(request(constant, constraints=owner)) == result
+    assert calls <= 2 * size**2
     invalid = replace(rows["0"], vectors=rows["0"].vectors | {"y": b"invalid"})
     assert provider.propose(request({"0": invalid})).status == "invalid-input"
     missing = provider.propose(request({"0": face("0")}))
     assert missing.review == {"0": ("missing-branch",)}
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_uniform_linkage_preserves_both_roundings_and_overlap_guards(shared, reverse):
+    rows = {}
+    links = []
+    for prefix, value, sizes in zip("ba" if reverse else "ab", (.9999, .9), ((3, 1, 1, 1), (3, 9))):
+        for event, size in enumerate(sizes):
+            burst = "shared" if shared and not event else f"{prefix}{event}"
+            for i in range(size):
+                key = f"{prefix}{event}{i}"
+                rows[key] = replace(face(key, value), burst=burst)
+                if event or i:
+                    links.append((f"{prefix}00", key))
+
+    # The eight pair means round up in aggregate. Excluding the shared
+    # event from the two-event core lowers the result by exactly one ulp.
+    dot = math.sumprod(*(struct.unpack("<ff", rows[k].vectors["x"]) for k in ("a00", "b00")))
+    expected = dot if shared else math.nextafter(dot, math.inf)
+    sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
+    accepted = session((("linkage", expected),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(accepted) == {tuple(sorted(rows))}
+    evidence, = accepted.groups[0].scores
+    assert evidence.score == expected
+    above = math.nextafter(expected, math.inf)
+    refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
+    assert partition(refused) == {tuple(sorted(k for k in rows if k.startswith(p))) for p in "ab"}
 
 
 def test_exchangeable_frames_cannot_nominate_again_after_the_first_joins():
