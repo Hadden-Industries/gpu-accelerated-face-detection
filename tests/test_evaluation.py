@@ -72,7 +72,7 @@ def pilot():
     )
     images = tuple(ev.ImageResult(p.id, tuple(ev.Detection(f.box, .9) for f in p.faces)
                                   if p.id != "A2" else ()) for p in photos)
-    return scope, ev.Run("single", images, scope.enrollment, gallery, queries, (), 13, 4096)
+    return scope, ev.Run("single", images, scope.enrollment, (*gallery, "reflection"), queries, (), 13, 4096)
 
 
 def test_reflection_under_changed_light_rare_guest_miss_and_unknown():
@@ -116,11 +116,140 @@ def test_exclude_observations_before_photo_reduction_and_report_failed_unknowns(
     assert (page.suggestions, page.relevant, page.score) == (("W1", "R2"), 2, Fraction(1, 2))
     failed = ev.score(scope, replace(run, enrolled=("EB", "EC")), POINT).search
     assert (failed.known.completed, failed.enrollment.completed, failed.pages[0].score) == (1, 2, 0)
+@pytest.mark.parametrize("pair", [("A1", "W1"), ("W1", "A1")])
+def test_direct_separations_apply_before_search_without_placement_eligibility(pair):
+    scope, run = pilot()
+    scope = replace(scope, separations=(pair, ("W1", "R2")))
+    page = ev.score(scope, run, POINT).search.pages[0]
+    assert (page.suggestions, page.score) == (("R1", "R2"), Fraction(2, 3))
+    frozen_pilot(scope)
+    for pairs in ((pair, pair[::-1]), (("A1", "R2"),), (("missing", "A1"),), (("W1", "W1"),)):
+        with pytest.raises(ValueError):
+            frozen_pilot(replace(scope, separations=pairs))
+
+
+def test_partial_separation_requires_identified_survivor():
+    scope, run = pilot()
+    scope = replace(scope, separations=(("U", "reflection"),))
+    query = run.queries[-2]
+    for face in (None, "reflection", "R1"):
+        hits = tuple(replace(h, face=face) if h.photo == "R1" else h for h in query.hits)
+        candidate = replace(run, queries=(*run.queries[:-2], replace(query, hits=hits), run.queries[-1]))
+        if face == "R1":
+            assert ev.score(scope, candidate, POINT).search.pages[-2].wrong == 2
+        else:
+            with pytest.raises(ValueError):
+                ev.score(scope, candidate, POINT)
+
+
+def test_enrollment_anchors_affect_purity_but_never_count_as_placements():
+    scope, run = pilot()
+    scope = replace(scope, eligible=("A1", "R1"), separations=(("EB", "A1"),))
+    frozen = frozen_pilot(scope)
+    link = ev.Link("assignment", "A1", "EA")
+    candidate = replace(run, profile="dual", links=(link,))
+    result = frozen.compare(run, candidate)
+    good = result.candidate.groups
+    assert result.group_gain
+    assert (good.eligible, good.correct, good.abstentions, good.coverage) == (2, 1, 1, Fraction(1, 2))
+    assert (good.precision, good.recall, good.splits, good.mixed) == (1, Fraction(1, 2), 1, 0)
+    weak = replace(candidate, links=(link, ev.Link("weak", "EA", "EB")))
+    result = frozen.compare(run, weak)
+    bad = result.candidate.groups
+    assert not result.group_gain
+    assert (bad.mixed, bad.wrong, bad.violations, bad.abstentions, bad.correct) == (1, 1, 1, 1, 0)
+    assert {a.kind for a in bad.actions if a.wrong} == {"weak"}
+    with pytest.raises(ValueError):
+        frozen.compare(run, replace(candidate, enrolled=("EB", "EC")))
+    with pytest.raises(ValueError):
+        frozen_pilot(replace(scope, eligible=("A1", "EA")))
+
+
+@pytest.mark.parametrize("reason", ["event", "family", "excluded", "self", "missing", "below"])
+def test_unknown_rejection_needs_eligible_indexed_competition_on_both_sides(reason):
+    scope, run = pilot()
+    photos = tuple(replace(p, **{reason: "U"}) if p.id == "R2" and reason in ("event", "family")
+                   else p for p in scope.photos)
+    gallery = ("R2", "U") if reason == "self" else ("R2",)
+    unknown = ev.Probe("U", "unknown", ("R2",) if reason in ("excluded", "self") else ())
+    scope = replace(scope, photos=photos, gallery=gallery, probes=(scope.probes[0], unknown))
+    frozen = frozen_pilot(scope)
+    indexed = () if reason == "missing" else gallery
+    base = replace(run, indexed_faces=indexed, queries=(
+        ev.Query("A1", None), ev.Query("U", tuple(ev.Hit(key, .3) for key in indexed))))
+    candidate = replace(run, profile="dual", indexed_faces=gallery, queries=(
+        ev.Query("A1", tuple(ev.Hit(key, .9) for key in gallery)),
+        ev.Query("U", tuple(ev.Hit(key, .3) for key in gallery))))
+    result = frozen.compare(base, candidate)
+    before, after = result.reference.search, result.candidate.search
+    assert (before.macro, after.macro, before.unknown_rate, after.unknown_rate) == (0, 1, 0, 0)
+    assert result.retrieval_gain == (reason == "below")
+    assert before.unknown == after.unknown == ev.Coverage(1, 1)
+    assert before.informative_unknown == ev.Coverage(int(reason == "below"), 1)
+    assert after.pages[-1].informative == (reason in ("below", "missing"))
+
+
 def calibration():
     photos = tuple(ev.Photo(f"c{i}", "cal", f"cal{i}",
                            (ev.Face("calface", box(1), "a"),) if not i else ()) for i in range(3))
     images = tuple(ev.ImageResult(p.id, (ev.Detection(box(1), .5),)) for p in photos)
     return ev.Scope(photos, (), (), ()), ev.Run("single", images, (), (), (), (), 0, 100)
+
+
+def frozen_pilot(scope):
+    c, single = calibration()
+    return ev.freeze(c, scope, single, POINT, replace(single, profile="dual"), POINT)
+
+
+def test_frozen_identity_success_requires_primary_match_even_in_calibration():
+    scope, run = pilot()
+    scope = replace(scope, eligible=("A1", "A2"))
+    frozen = frozen_pilot(scope)
+    queries = (run.queries[0], ev.Query("A2", run.queries[0].hits), *run.queries[2:])
+    copied = replace(run, queries=queries)
+    assert ev.score(scope, copied, POINT).search.pages[1].score == Fraction(4, 5)
+    assert frozen.compare(run, replace(run, profile="dual")).reference.search.pages[1].score == 0
+    c, single = calibration()
+    for bad in (copied, replace(run, links=(ev.Link("assignment", "A1", "A2"),)),
+                *(replace(run, images=tuple(
+                    ev.ImageResult(i.photo, (ev.Detection(box(10), .49),)) if i.photo == key else i
+                    for i in run.images)) for key in ("EA", "W2", "V"))):
+        dual = replace(bad, profile="dual")
+        with pytest.raises(ValueError, match="Invalid or incomplete evaluation evidence"):
+            frozen.compare(run, dual)
+        with pytest.raises(ValueError):
+            frozen.compare(bad, replace(run, profile="dual"))
+        with pytest.raises(ValueError):
+            ev.freeze(scope, c, run, POINT, dual, POINT)
+
+
+def test_indexed_faces_preserve_support_even_when_original_stays_searchable():
+    scope, run = pilot()
+    frozen = frozen_pilot(scope)
+    a, missed, b, *rest = run.queries
+    # B's highest-scoring distractor occupies the tenth positive's slot.
+    scores = tuple(replace(h, score=.7) if h.photo == "W2" else h for h in b.hits)
+    distractor = replace(b, hits=(*scores, ev.Hit("R1", .99, "reflection")))
+    weaker = replace(run, queries=(a, missed, distractor, *rest))
+    hits = tuple(h for h in a.hits if h.face != "reflection")
+    candidate = replace(run, profile="dual", indexed_faces=run.indexed_faces[:-1],
+                        queries=(replace(a, hits=hits), missed, replace(b, hits=scores), *rest))
+    comparison = frozen.compare(weaker, candidate)
+    before, after = comparison.reference.search, comparison.candidate.search
+    assert before.gallery == after.gallery == ev.Coverage(18, 18)
+    assert (before.gallery_faces, after.gallery_faces) == (ev.Coverage(19, 19), ev.Coverage(18, 19))
+    assert (before.pages[2].score, after.pages[2].score) == (Fraction(9, 10), 1)
+    assert before.macro < after.macro and not comparison.retrieval_gain
+    assert frozen.compare(weaker, replace(candidate, indexed_faces=run.indexed_faces)).retrieval_gain
+    partial = tuple(replace(i, detections=i.detections[:1]) if i.photo == "R1" else i for i in run.images)
+    assert not frozen.compare(weaker, replace(candidate, images=partial)).retrieval_gain
+    for bad in (replace(candidate, queries=run.queries),
+                replace(candidate, images=partial, indexed_faces=run.indexed_faces),
+                replace(candidate, indexed_faces=(*candidate.indexed_faces, "EA")),
+                replace(candidate, queries=(ev.Query("A1", (*hits, ev.Hit("W1", .9, "R1"))),
+                                            *candidate.queries[1:]))):
+        with pytest.raises(ValueError):
+            frozen.compare(run, bad)
 
 
 def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_gain():
@@ -211,7 +340,7 @@ def test_invalid_or_incomplete_arrays_fail_closed_without_private_diagnostics():
         replace(run, queries=(replace(a, hits=a.hits[1:]), *queries)),
         replace(run, queries=(replace(a, hits=a.hits + (ev.Hit(private, .95),)), *queries)),
         replace(run, queries=(replace(a, hits=a.hits + (ev.Hit("A1", float("nan")),)), *queries)),
-        replace(run, indexed=run.indexed + ("A1",)),
+        replace(run, indexed_faces=run.indexed_faces + ("A1",)),
         replace(run, enrolled=(*run.enrolled, "U")),
         replace(run, peak_bytes=True),
         replace(run, reviews=-1),
