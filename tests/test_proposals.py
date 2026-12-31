@@ -168,6 +168,58 @@ def test_gallery_stops_before_next_disconnected_read(operation, source, step):
     assert len(set(events)) == len(events)
 
 
+@pytest.mark.parametrize("operation", ["rank", "propose"])
+@pytest.mark.parametrize("history", [False, True])
+def test_stored_exhaustion_releases_gallery_borrows(operation, history):
+    import gc
+    import weakref
+
+    stop = StopIteration()
+    if history:
+        try:
+            raise stop
+        except StopIteration:
+            pass
+    prior = stop.__traceback__
+    exhausted = False
+
+    # The iterator itself owns neither the rows nor the other request mapping.
+    class Empty:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            nonlocal exhausted
+            exhausted = True
+            raise stop
+
+    class Rows(dict):
+        def __iter__(self):
+            return Empty()
+
+    class Marker(dict):
+        pass
+
+    rows = Rows()
+    sibling = Marker()
+    active = session()
+    if operation == "rank":
+        sibling.update(face("A").vectors)
+        sample = gallery.RankRequest(
+            token="t", profile="f", revision="r", policy="p", rows=rows, limit=1,
+            query=gallery.Query(observation="q", photo="B", vectors=sibling),
+        )
+    else:
+        sample = request(rows, prototypes=sibling)
+    borrowed = weakref.ref(rows), weakref.ref(sibling)
+    result = getattr(active, operation)(sample)
+    assert exhausted and result.status == "ok"
+    del sample, rows, sibling
+    gc.collect()
+    assert tuple(ref() for ref in borrowed) == (None, None)
+    assert stop.__traceback__ is prior
+
+
 @pytest.mark.parametrize("tier", ["clear", "weak"])
 @pytest.mark.parametrize("mode", ["incremental", "reconcile"])
 def test_winner_support_runner_below_cutoff_and_correction(tier, mode):

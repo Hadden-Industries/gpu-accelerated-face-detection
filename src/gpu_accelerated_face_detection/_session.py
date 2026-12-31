@@ -55,8 +55,9 @@ class _MappingReader[T]:
     def __next__(self) -> str:
         try:
             key = next(self.keys)
-        except StopIteration:
-            pass
+        except StopIteration as error:
+            # A stored exhaustion signal can otherwise retain the entire request.
+            _release_tracebacks(error)
         else:
             if self.check is not None:
                 self.check()
