@@ -603,3 +603,133 @@ def test_excluded_hit_cannot_hide_a_remaining_unknown_suggestion():
         else:
             with pytest.raises(ValueError):
                 ev.score(scope, replace(run, queries=updated), POINT)
+
+
+def test_combined_gallery_links_require_indexed_targets_but_abstentions_stay_eligible():
+    scope, run = pilot()
+    pair = ("R2", "R3")
+    scope = replace(scope, gallery=pair, eligible=pair, probes=())
+    frozen = frozen_pilot(scope)
+    base = replace(run, indexed_faces=(), queries=())
+    links = (ev.Link("union", *pair),)
+    dual = replace(base, profile="dual", links=links)
+    assert ev.score(scope, dual, POINT).groups.correct == 2
+    result = frozen.compare(base, replace(dual, indexed_faces=pair))
+    assert result.group_gain
+    assert (result.reference.groups.eligible, result.reference.groups.abstentions) == (2, 2)
+    calibration_scope, _ = calibration()
+    for indexed in ((), ("R2",), ("R3",)):
+        bad = replace(dual, indexed_faces=indexed)
+        with pytest.raises(ValueError):
+            frozen.compare(base, bad)
+        with pytest.raises(ValueError):
+            frozen.compare(replace(bad, profile="single"), replace(dual, indexed_faces=pair))
+        with pytest.raises(ValueError):
+            ev.freeze(scope, calibration_scope, base, POINT, bad, POINT)
+
+
+def extra_pilot():
+    scope, run = pilot()
+    scope = replace(scope, gallery=("R3",), probes=(scope.probes[0], scope.probes[-2]))
+    unknown = ev.Query("U", (ev.Hit("R3", .3),))
+    base = replace(run, indexed_faces=("R3",), queries=(ev.Query("A1", (ev.Hit("R3", .79),)), unknown))
+    images = tuple(replace(i, detections=(*i.detections, ev.Detection(box(60), .9)))
+                   if i.photo == "R3" else i for i in run.images)
+    dual = replace(base, profile="dual", images=images, queries=(ev.Query("A1", (ev.Hit("R3", .9),)), unknown))
+    return scope, base, dual
+
+
+def test_unattributed_gallery_detections_cannot_earn_combined_credit():
+    scope, base, dual = extra_pilot()
+    frozen = frozen_pilot(scope)
+    assert frozen.compare(base, replace(dual, images=base.images)).retrieval_gain
+    heldout, _ = calibration()
+    swapped = (replace(base, images=dual.images), replace(dual, images=base.images))
+    for single, candidate in ((base, dual), swapped):
+        with pytest.raises(ValueError):
+            frozen.compare(single, candidate)
+        with pytest.raises(ValueError):
+            ev.freeze(scope, heldout, single, POINT, candidate, POINT)
+    # The detector's extra box produced no usable vector.
+    assert frozen.compare(base, replace(dual, indexed_extras=())).retrieval_gain
+
+
+def test_indexed_extra_can_win_an_original_without_supporting_identity():
+    scope, base, dual = extra_pilot()
+    frozen = frozen_pilot(scope)
+    extra = ev.Extra("R3", "extra")
+    dual = replace(dual, indexed_extras=(extra,))
+    with pytest.raises(ValueError):
+        frozen.compare(base, dual)
+    unknown = ev.Query("U", (ev.Hit("R3", .3, "extra"),))
+    for score in (.79, .95):
+        known = ev.Query("A1", (ev.Hit("R3", .9, "extra"), ev.Hit("R3", score, "R3")))
+        result = frozen.compare(base, replace(dual, queries=(known, unknown)))
+        assert result.candidate.search.macro == 1
+        assert result.candidate.search.supported_macro == int(score == .95)
+        assert result.retrieval_gain == (score == .95)
+    no_queries = frozen_pilot(replace(scope, probes=()))
+    detector_only = no_queries.compare(replace(base, queries=()), replace(dual, queries=(), indexed_extras=None))
+    assert detector_only.candidate.detection.primary.fp == 1
+    for invalid in ([extra], (extra, extra), (extra, ev.Extra("R3", "second")),
+                    (ev.Extra("R3", "EA"),), (ev.Extra("R3", " "),), (ev.Extra("R3", True),),
+                    (ev.Extra("R2", "extra"),)):
+        with pytest.raises(ValueError):
+            no_queries.compare(replace(base, queries=()), replace(dual, indexed_extras=invalid, queries=()))
+
+
+def test_extra_cannot_replace_a_missed_gallery_face_or_move_between_originals():
+    scope, base, dual = extra_pilot()
+    scope = replace(scope, gallery=("R2", "R3"))
+    frozen = frozen_pilot(scope)
+    images = tuple(replace(i, detections=i.detections[1:]) if i.photo == "R3" else i for i in dual.images)
+    candidate = replace(dual, images=images, indexed_faces=(), indexed_extras=(ev.Extra("R3", "extra"),))
+    result = frozen.compare(base, candidate)
+    search = result.candidate.search
+    assert search.gallery == search.gallery_faces == ev.Coverage(0, 2)
+    assert search.macro == Fraction(1, 2) and search.supported_macro == 0
+    assert not result.retrieval_gain
+    with pytest.raises(ValueError):
+        frozen.compare(base, replace(candidate, indexed_extras=(ev.Extra("R2", "extra"),),
+                                     queries=(ev.Query("A1", None), ev.Query("U", None))))
+
+
+def test_negative_gallery_original_can_supply_unknown_competition_without_label_coverage():
+    scope, base, dual = extra_pilot()
+    negative = ev.Photo("negative", "N", "N", ())
+    scope = replace(scope, photos=(*scope.photos, negative), gallery=("R3", negative.id))
+    frozen = frozen_pilot(scope)
+    image = ev.ImageResult(negative.id, (ev.Detection(box(10), .9),))
+    for score in (.3, .9):
+        query = ev.Query("U", (ev.Hit(negative.id, score, "extra"),))
+        single = replace(base, indexed_faces=(), indexed_extras=(ev.Extra(negative.id, "extra"),),
+                         images=(*base.images, image), queries=(ev.Query("A1", None), query))
+        candidate = replace(dual, images=(*base.images, replace(image, detections=())))
+        result = frozen.compare(single, candidate)
+        search = result.reference.search
+        assert search.gallery == search.gallery_faces == ev.Coverage(0, 1)
+        assert result.candidate.search.gallery == ev.Coverage(1, 1)
+        assert search.informative_unknown == ev.Coverage(1, 1)
+        assert search.unknown_rate == int(score == .9)
+        assert result.retrieval_gain
+        with pytest.raises(ValueError):
+            frozen.compare(replace(single, queries=(single.queries[0], ev.Query("U", ()))), candidate)
+
+
+def test_extra_survives_label_exclusion_but_not_event_or_family_exclusion():
+    scope, base, dual = extra_pilot()
+    scope = replace(scope, separations=(("U", "R3"),))
+    known = ev.Query("A1", (ev.Hit("R3", .9, "R3"),))
+    blocked = ev.Hit("R3", .99, "R3")
+    dual = replace(dual, indexed_extras=(ev.Extra("R3", "extra"),),
+                   queries=(known, ev.Query("U", (blocked,))))
+    frozen = frozen_pilot(scope)
+    with pytest.raises(ValueError):
+        frozen.compare(base, dual)
+    candidate = replace(dual, queries=(known, ev.Query("U", (blocked, ev.Hit("R3", .9, "extra")))))
+    assert frozen.compare(base, candidate).candidate.search.unknown_rate == 1
+    for attr in ("event", "family"):
+        photos = tuple(replace(p, **{attr: "U"}) if p.id == "R3" else p for p in scope.photos)
+        other = frozen_pilot(replace(scope, photos=photos))
+        omitted = replace(dual, queries=(known, ev.Query("U", ())))
+        assert not other.compare(base, omitted).candidate.search.pages[-1].informative
