@@ -4,6 +4,7 @@ import errno
 import math
 import struct
 import weakref
+from asyncio import CancelledError as AsyncCancelledError
 from concurrent.futures import CancelledError
 from dataclasses import replace
 
@@ -559,7 +560,17 @@ def test_offline_nonretention_and_bounded_diagnostics(monkeypatch):
     assert "private" not in repr(refusal)
 
 
-def test_cancellation_probe_failure_during_gallery_read_is_not_bad_input():
+@pytest.mark.parametrize("error, status, reason", [
+    (ValueError("private"), "failed", "rank-failed"),
+    (FileNotFoundError("private"), "failed", "rank-failed"),
+    (ImportError("private"), "failed", "rank-failed"),
+    *((OSError(0, "private", None, code), "failed", "rank-failed") for code in (126, 127, 182, 1157)),
+    (OSError(errno.ENOMEM, "private"), "resource-limit", "rank-memory"),
+    (OSError(errno.EMFILE, "private"), "resource-limit", "rank-parent-resource"),
+    (CancelledError(), "cancelled", "rank-cancelled"),
+    (AsyncCancelledError(), "cancelled", "rank-cancelled"),
+])
+def test_cancellation_probe_failure_during_gallery_read(error, status, reason):
     failed = False
 
     class Rows(dict):
@@ -570,11 +581,12 @@ def test_cancellation_probe_failure_during_gallery_read_is_not_bad_input():
 
     def probe():
         if failed:
-            raise ValueError("private")
+            raise error
         return False
 
     result = session(cancelled=probe).rank(request(rows=Rows(request().rows)))
-    assert result.status == "failed" and "private" not in repr(result)
+    assert (result.status, result.reason) == (status, reason)
+    assert "private" not in repr(result)
 
 
 @pytest.mark.parametrize("scores", [[], [.5], [math.nan] * 4, [math.inf] * 4])

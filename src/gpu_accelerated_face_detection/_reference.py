@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from ._detection import Detection, associate, origins
+from ._session import _poll
 from .analysis import Description, Geometry, MissingReason, Observation, QualityCues
 
 
@@ -252,7 +253,11 @@ class Reference:
         self.space, = profile.spaces
         self.detector = detector
         self.encoder = encoder
-        self.check = check
+        self._probe = check
+
+    def check(self) -> None:
+        """Isolate the caller probe before validation, inference or solver work."""
+        _poll(self._probe)
 
     def _detect(self, image: np.ndarray) -> Iterator[Detection]:
         """Visit one bounded native tile at a time after the global pass."""

@@ -2644,6 +2644,7 @@ def test_stored_cardinality_before_inference(declared):
 @pytest.mark.parametrize("error, status", [
     (ValueError, "failed"), (KeyError, "failed"), (TypeError, "failed"),
     (OverflowError, "failed"), (MemoryError, "resource-limit"),
+    (FileNotFoundError, "failed"), (ImportError, "failed"),
 ])
 def test_stored_probe_failure(error, status):
     def check():
@@ -2653,6 +2654,17 @@ def test_stored_probe_failure(error, status):
     result = session(Detector(), encoder, check).reembed(reembed_request())
     assert result.status == status and "private" not in repr(result)
     assert not encoder.aligned
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, ImportError])
+def test_analysis_probe_failure_before_detection(error):
+    def check():
+        raise error("private")
+
+    detector = Detector([FACE])
+    result = session(detector, Encoder(), check).analyze(REQUEST)
+    assert (result.status, result.reason) == ("failed", "analysis-failed")
+    assert not detector.calls and "private" not in repr(result)
 
 
 @pytest.mark.parametrize("phase", ["row", "pair"])

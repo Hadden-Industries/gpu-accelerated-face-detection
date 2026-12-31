@@ -1124,7 +1124,10 @@ def test_late_cancellation_resource_and_probe_failures_are_bounded_and_retryable
     assert len(control.groups[0].members) == len(rows)
     assert "private" not in repr(control) + repr(control.groups[0]) + repr(control.groups[0].scores)
     for when in (1, len(calls) // 2):
-        for error, status in ((None, "cancelled"), (MemoryError, "resource-limit"), (ValueError, "failed")):
+        for error, status in (
+            (None, "cancelled"), (MemoryError, "resource-limit"), (ValueError, "failed"),
+            (FileNotFoundError, "failed"), (ImportError, "failed"),
+        ):
             calls.clear()
             result = provider.propose(sample)
             assert result.status == status and not hasattr(result, "groups")

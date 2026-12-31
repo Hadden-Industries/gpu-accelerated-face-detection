@@ -106,11 +106,15 @@ def _validate_geometry(face: Observation | Geometry, width: int, height: int) ->
 
 
 def _poll(probe: Callable[[], bool | None]) -> None:
-    """Keep probe failures distinct from defects in the input being validated."""
+    """Keep caller failures separate from malformed input and missing providers."""
     try:
         if probe():
             raise CancelledError
-    except (ValueError, KeyError, TypeError, OverflowError):
+    except CancelledError:
+        raise
+    except Exception as error:
+        if _resource_kind(error) is not None:
+            raise
         raise RuntimeError from None
 
 
@@ -127,7 +131,7 @@ def _stored(
     expected = len(request.geometry)
     result = {}
     for key in request.geometry:
-        _poll(check)
+        check()
         if not _identifier(key) or key in result:
             raise ValueError
         face = request.geometry[key]
@@ -166,7 +170,7 @@ def _reembed(
         else:
             raise ValueError
     result = Reembedding(**bindings, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
-    _poll(reference.check)
+    reference.check()
     return result
 
 
@@ -221,7 +225,7 @@ def _observations(
     observations = {}
     for row in rows:
         if check is not None:
-            _poll(check)
+            check()
         if type(row) is not tuple:
             raise ValueError
         key, face = row
@@ -241,7 +245,7 @@ def _validate_pairs(
     seen = set()
     for pair in pairs:
         if check is not None:
-            _poll(check)
+            check()
         if (
             type(pair) is not Pair or type(pair.kind) is not str
             or pair.kind not in ("distinct", "possible-repeat", "unknown")
@@ -477,7 +481,7 @@ class _Session:
             )
             result = Analysis(**bindings, observations=observations, pairs=pairs)
             if self._reference is not None:
-                _poll(self._reference.check)
+                self._reference.check()
             return result
         except (Exception, AsyncCancelledError) as error:
             status, reason = _failure(error, stage)
