@@ -252,11 +252,15 @@ def test_indexed_faces_preserve_support_even_when_original_stays_searchable():
             frozen.compare(run, bad)
 
 
-def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_gain():
-    faces = (ev.Face("A", box(10), "a"), ev.Face("B", box(14), "b"))
+@pytest.mark.parametrize(("left", "right"), [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("x", [11, 14])
+def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_gain(left, right, x):
+    faces = (ev.Face(left, box(10), "a", "small"), ev.Face(right, box(14), "b", "portrait"))
     group = ev.Photo("group", "e", "f", faces)
     photos = (group, ev.Photo("negative", "n", "g", ()))
-    first = ev.Detection(box(11), .5)
+    # At 11 both pass strict. At 14 the left still passes primary at IoU 17/25.
+    expected = left if x == 11 else right
+    first = ev.Detection(box(x), .5)
     duplicate = replace(first, score=.9)
     below = replace(first, score=.49)
     negative = ev.ImageResult("negative", ())
@@ -266,7 +270,8 @@ def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_ga
     reversed_images = (replace(images[0], detections=images[0].detections[::-1]), negative)
     assert ev.detect((reversed_group, photos[1]), reversed_images, .5) == report
     for counts in (report.primary, report.strict):
-        assert (counts.tp, counts.fp, counts.misses, counts.matched) == (1, 1, 1, {"A"})
+        assert (counts.tp, counts.fp, counts.misses, counts.matched) == (1, 1, 1, {expected})
+        assert (counts.small.recall, counts.portrait.recall) == ((1, 0) if x == 11 else (0, 1))
 
     calibration_scope, single = calibration()
     scope = ev.Scope(photos, (), (), ())
@@ -278,6 +283,32 @@ def test_duplicate_geometry_cannot_recover_an_adjacent_face_or_earn_detection_ga
     adjacent = ev.ImageResult("group", (first, ev.Detection(box(12), .9)))
     improved = frozen.compare(base, replace(candidate, images=(adjacent, negative)))
     assert improved.detection_gain and improved.candidate.detection.strict.tp == 2
+
+
+@pytest.mark.parametrize(("positions", "expected"), [
+    # Taking B for the first prediction loses its exact match on the second.
+    ((16, 13, 10, 12, 13), {"B", "C"}),
+    # Both predictions tie between their neighbours. Prefer A, then B.
+    ((10, 14, 18, 12, 16), {"A", "B"}),
+])
+def test_matching_optimizes_total_iou_then_stable_ids_under_permutation(positions, expected):
+    a, b, c, x, y = positions
+    faces = (ev.Face("A", box(a), "a"), ev.Face("B", box(b), "b"), ev.Face("C", box(c), "c"))
+    predictions = (ev.Detection(box(x), .9), ev.Detection(box(y), .7))
+    for labels in (faces, faces[::-1]):
+        for boxes in (predictions, predictions[::-1]):
+            report = ev.detect((ev.Photo("group", "e", "f", labels),), (ev.ImageResult("group", boxes),), .5)
+            for counts in (report.primary, report.strict):
+                assert counts.matched == expected
+
+
+def test_nested_geometry_keeps_an_iou_advantage_smaller_than_float_precision():
+    # Both IoUs round to 1.0, but only B covers the full predicted rectangle.
+    inner = (2 ** -55, 0, 21, 10)
+    faces = (ev.Face("A", inner, "a"), ev.Face("B", box(0), "b"))
+    image = ev.ImageResult("group", (ev.Detection(box(0), .9),))
+    report = ev.detect((ev.Photo("group", "e", "f", faces),), (image,), .5)
+    assert report.primary.matched == report.strict.matched == {"B"}
 
 
 def test_frozen_budget_and_combined_gains_never_credit_ties_regressions_or_swapped_failures():

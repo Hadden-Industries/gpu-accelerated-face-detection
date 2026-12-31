@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from fractions import Fraction
+from math import lcm
 from typing import Literal
 
 from ._profile import _identifier
@@ -139,27 +140,45 @@ def labels(photos: tuple[Photo, ...]) -> dict[str, tuple[Photo, Face]]:
 
 
 def _matched(faces: tuple[Face, ...], boxes: list[Box], threshold: Fraction) -> set[str]:
-    """Sparse maximum cardinality per photo. Canonical row/column order breaks ties."""
-    from scipy.sparse import csr_array
-    from scipy.sparse.csgraph import maximum_bipartite_matching
+    """Maximize count, then total IoU, then prefer earlier face IDs and boxes."""
+    import networkx as nx
 
     if not faces or not boxes:
         return set()
-    # One column per geometry. The tally still charges every kept prediction.
+    # Integer geometry nodes are distinct from string IDs. Charge duplicates in tally.
     rectangles = [_rectangle(box) for box in sorted(set(boxes))]
-    columns, offsets = [], [0]
-    ordered = sorted(faces, key=lambda face: face.id)
-    for face in ordered:
+    graph = nx.Graph(backend="networkx")
+    for face in faces:
         l, t, r, b, area = _rectangle(face.box)
         for i, (x, y, u, v, other) in enumerate(rectangles):
             width, height = min(r, u) - max(l, x), min(b, v) - max(t, y)
             overlap = max(0, width) * max(0, height)
-            if overlap >= threshold * (area + other - overlap):
-                columns.append(i)
-        offsets.append(len(columns))
-    graph = csr_array(([1] * len(columns), columns, offsets), shape=(len(faces), len(rectangles)))
-    assignment = maximum_bipartite_matching(graph, perm_type="column")
-    return {f.id for f, column in zip(ordered, assignment, strict=True) if column >= 0}
+            union = area + other - overlap
+            if overlap >= threshold * union:
+                graph.add_edge(face.id, i, iou=overlap / union)
+
+    matched = set()
+    for nodes in nx.connected_components(graph, backend="networkx"):
+        # Independent components keep the exact common denominator local.
+        ids = sorted(node for node in nodes if isinstance(node, str))
+        columns = sorted(node for node in nodes if isinstance(node, int))
+        component = graph.subgraph(nodes)
+        scale = lcm(*(iou.denominator for _, _, iou in component.edges(data="iou")))
+        # One digit per ID encodes its selected box (zero for unmatched).
+        # Even the largest combined tie-break is less than one scaled IoU unit.
+        radix = len(columns) + 1
+        digits = {column: radix - 1 - index for index, column in enumerate(columns)}
+        unit = radix ** len(ids)
+        place = unit
+        for face_id in ids:
+            place //= radix
+            for column, edge in component[face_id].items():
+                iou = edge["iou"]
+                exact = iou.numerator * (scale // iou.denominator)
+                edge["weight"] = exact * unit + digits[column] * place
+        pairs = nx.max_weight_matching(component, maxcardinality=True, backend="networkx")
+        matched.update(node for pair in pairs for node in pair if isinstance(node, str))
+    return matched
 
 
 def detect(photos: tuple[Photo, ...], images: tuple[ImageResult, ...], cutoff: float) -> DetectionReport:
