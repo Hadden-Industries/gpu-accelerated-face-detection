@@ -7,7 +7,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 
-from ._constraints import exclusions
+from ._constraints import Contradiction, exclusions
 from ._profile import _identifier
 from ._session import _failure, _gallery_bindings, _poll, _resource_kind, _valid_tier, _validate_pairs, _vectors
 from .analysis import Description
@@ -206,6 +206,8 @@ def rank(
         check()
         try:
             vectors, rows, blocked = _gallery(request, dimensions, check)
+        except Contradiction:
+            return RankFailure(**bindings, status="invalid-input", reason="contradictory-constraints")
         except (ValueError, KeyError, TypeError, OverflowError):
             return RankFailure(**bindings, status="invalid-input", reason="invalid-gallery")
         if any(space not in vectors for space, _ in policy.weights):

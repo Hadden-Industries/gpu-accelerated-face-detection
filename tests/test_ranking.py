@@ -12,7 +12,8 @@ import pytest
 import gpu_accelerated_face_detection as package
 from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, ReembedRequest, Space
 from gpu_accelerated_face_detection.gallery import (
-    Constraints, Coverage, GalleryRow, Query, RankFailure, Ranking, RankRequest,
+    Constraints, Coverage, GalleryRow, ObservationPair, PersonConstraint,
+    Query, RankFailure, Ranking, RankRequest,
 )
 
 
@@ -159,7 +160,7 @@ def test_c2_and_worked_example(width):
     (("b1", "b2", "c1", "d1"), [], None),
 ])
 def test_face_exclusions_before_reduction(removed, photos, first):
-    decisions = Constraints(separations=tuple(("q", obs) for obs in removed))
+    decisions = Constraints(separations=tuple(ObservationPair(first="q", second=obs) for obs in removed))
     hints = (Pair(first="b1", second="b2", kind="possible-repeat"),)
     result = session().rank(request(constraints=decisions, pairs=hints))
     assert result.status == "ok"
@@ -175,15 +176,36 @@ def test_separations_and_person_rejections_are_symmetric_across_positive_compone
     # q and b1 both connect through other observations. c1 is separated
     # from b2 only, so composing the two negatives would wrongly hide C.
     common = dict(
-        links=(("q", "a2"), ("b1", "b2")),
-        separations=(("c1", "b2"),),
+        links=(ObservationPair(first="q", second="a2"), ObservationPair(first="b1", second="b2")),
+        separations=(ObservationPair(first="c1", second="b2"),),
     )
     for constraints in (
-        Constraints(links=common["links"], separations=(("b2", "a2"), ("c1", "b2"))),
-        Constraints(**common, memberships=(("a2", "P"),), rejections=(("b2", "P"),)),
-        Constraints(**common, memberships=(("b2", "P"),), rejections=(("a2", "P"),)),
-        Constraints(memberships=(("q", "P"), ("a2", "P"), ("b1", "Q"), ("b2", "Q")),
-                    separations=(("a2", "b2"),)),
+        Constraints(
+            links=common["links"],
+            separations=(
+                ObservationPair(first="b2", second="a2"),
+                ObservationPair(first="c1", second="b2"),
+            ),
+        ),
+        Constraints(
+            **common,
+            memberships=(PersonConstraint(observation="a2", person="P"),),
+            rejections=(PersonConstraint(observation="b2", person="P"),),
+        ),
+        Constraints(
+            **common,
+            memberships=(PersonConstraint(observation="b2", person="P"),),
+            rejections=(PersonConstraint(observation="a2", person="P"),),
+        ),
+        Constraints(
+            memberships=(
+                PersonConstraint(observation="q", person="P"),
+                PersonConstraint(observation="a2", person="P"),
+                PersonConstraint(observation="b1", person="Q"),
+                PersonConstraint(observation="b2", person="Q"),
+            ),
+            separations=(ObservationPair(first="a2", second="b2"),),
+        ),
     ):
         result = session().rank(request(
             constraints=constraints, pairs=(Pair(first="b1", second="b2", kind="distinct"),),
@@ -192,18 +214,78 @@ def test_separations_and_person_rejections_are_symmetric_across_positive_compone
 
 
 @pytest.mark.parametrize("constraints", [
-    Constraints(links=(("a2", "q"),), separations=(("q", "a2"),)),
-    Constraints(links=(("b1", "b2"),), memberships=(("b1", "P"),), rejections=(("b2", "P"),)),
-    Constraints(links=(("a2", "q"),), memberships=(("a2", "P"), ("q", "Q"))),
-    Constraints(separations=(("b1", "b2"), ("b2", "b1"))),
-    Constraints(memberships=(("missing", "P"),)),
-    Constraints(links=(("b2", "missing"),)),
-    Constraints(rejections=(("q", " "),)),
+    Constraints(
+        links=(ObservationPair(first="a2", second="q"),),
+        separations=(ObservationPair(first="q", second="a2"),),
+    ),
+    Constraints(
+        links=(ObservationPair(first="b1", second="b2"),),
+        memberships=(PersonConstraint(observation="b1", person="P"),),
+        rejections=(PersonConstraint(observation="b2", person="P"),),
+    ),
+    Constraints(
+        links=(ObservationPair(first="a2", second="q"),),
+        memberships=(
+            PersonConstraint(observation="a2", person="P"),
+            PersonConstraint(observation="q", person="Q"),
+        ),
+    ),
+    Constraints(
+        separations=(
+            ObservationPair(first="b1", second="b2"),
+            ObservationPair(first="b2", second="b1"),
+        ),
+    ),
+    Constraints(memberships=(PersonConstraint(observation="missing", person="P"),)),
+    Constraints(links=(ObservationPair(first="b2", second="missing"),)),
+    Constraints(rejections=(PersonConstraint(observation="q", person=" "),)),
 ])
 def test_bad_decisions_are_atomic(constraints):
     active = session()
     assert active.rank(request(constraints=constraints)).status == "invalid-input"
     assert active.rank(request()).coverage.photos == 3
+
+
+def test_observation_and_person_collision_requires_named_facts():
+    rows = {"b": row("B", .99), "P": row("other", .97)}
+    facts = Constraints(
+        memberships=(PersonConstraint(observation="b", person="P"),),
+        rejections=(PersonConstraint(person="P", observation="q"),),
+    )
+    sample = request(rows=rows, constraints=facts)
+    active = session()
+    result = active.rank(sample)
+    assert [hit.photo for hit in result.hits] == ["other"]
+    assert result.hits[0].matches[0].observation == "P"
+    allowed = active.rank(replace(sample, constraints=replace(facts, rejections=())))
+    assert [hit.photo for hit in allowed.hits] == ["B", "other"]
+    for bad in (
+        replace(facts, rejections=(("P", "q"),)),
+        replace(facts, memberships=(("b", "P"),)),
+        replace(facts, rejections=(ObservationPair(first="P", second="q"),)),
+        replace(facts, memberships=facts.memberships * 2),
+    ):
+        failure = active.rank(replace(sample, constraints=bad))
+        assert (failure.status, failure.reason) == ("invalid-input", "invalid-gallery")
+
+
+@pytest.mark.parametrize("record, fields", [
+    (ObservationPair, ("first", "second")), (PersonConstraint, ("observation", "person")),
+])
+def test_owner_facts_require_keywords_and_hide_ids(record, fields):
+    with pytest.raises(TypeError):
+        record("private-id", "other-id")
+    fact = record(**dict(zip(fields, ("private-id", "other-id"))))
+    assert "private-id" not in repr(fact) and "other-id" not in repr(fact)
+
+
+def test_conflicting_owner_decisions_have_a_distinct_reason():
+    facts = Constraints(
+        links=(ObservationPair(first="a2", second="q"),),
+        separations=(ObservationPair(first="q", second="a2"),),
+    )
+    result = session().rank(request(constraints=facts))
+    assert (result.status, result.reason) == ("invalid-input", "contradictory-constraints")
 
 
 def test_pressure_retries_same_block_without_losing_or_duplicating_evidence(monkeypatch):
@@ -404,7 +486,8 @@ def test_even_excluded_rows_must_have_valid_supplied_vectors(payloads):
     for key in ("a2", "b1"):
         rows = request().rows
         rows[key] = replace(rows[key], vectors=payloads)
-        result = session().rank(request(rows=rows, constraints=Constraints(separations=(("q", "b1"),))))
+        constraints = Constraints(separations=(ObservationPair(first="q", second="b1"),))
+        result = session().rank(request(rows=rows, constraints=constraints))
         assert result.status == "invalid-input"
         assert "private" not in repr(result) and not hasattr(result, "hits")
 

@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterator, Mapping
 
 from ._profile import _identifier
-from .gallery import Constraints
+from .gallery import Constraints, ObservationPair, PersonConstraint
 
 
 # A person ID and an observation ID may have the same spelling.
@@ -12,7 +12,7 @@ type _Edge = tuple[_Node, _Node]
 
 
 def _edges(
-    entries: tuple[tuple[str, str], ...], person: bool, photos: Mapping[str, str],
+    entries: tuple[ObservationPair | PersonConstraint, ...], person: bool, photos: Mapping[str, str],
     check: Callable[[], None],
 ) -> Iterator[_Edge]:
     """Reject repeated undirected facts and out-of-scope observation references."""
@@ -21,9 +21,14 @@ def _edges(
     seen = set()
     for entry in entries:
         check()
-        if type(entry) is not tuple or len(entry) != 2 or not all(map(_identifier, entry)):
+        if person and type(entry) is PersonConstraint:
+            left, right = entry.observation, entry.person
+        elif not person and type(entry) is ObservationPair:
+            left, right = entry.first, entry.second
+        else:
             raise ValueError
-        left, right = entry
+        if not _identifier(left) or not _identifier(right):
+            raise ValueError
         if left not in photos or (not person and right not in photos):
             raise ValueError
         edge = ((False, left), (person, right))

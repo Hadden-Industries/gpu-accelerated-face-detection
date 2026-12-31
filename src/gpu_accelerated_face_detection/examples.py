@@ -128,7 +128,7 @@ def _ranking() -> None:
         (("b1", "b2"), ()),
     )):
         sample = replace(request, token=f"rank{i}", revision=f"r{i}", constraints=g.Constraints(
-            separations=tuple(("q", key) for key in excluded),
+            separations=tuple(g.ObservationPair(first="q", second=key) for key in excluded),
         ))
         _rank(session, sample, remaining + tail, g.Coverage(
             total=5, excluded=i + 1, ineligible=0, scored=4-i, passing=4-i, photos=len(remaining)+2,
@@ -180,7 +180,10 @@ def _corrections() -> None:
            and all("possible-repeat" in late.review.get(k, ()) for k in ("b1", "b2")),
            "C3 hints")
     _check(_gallery().propose(original) == late, "C3 replay")
-    owner = g.Constraints(links=(("b1", "b2"),), separations=(("b1", "b3"),))
+    owner = g.Constraints(
+        links=(g.ObservationPair(first="b1", second="b2"),),
+        separations=(g.ObservationPair(first="b1", second="b3"),),
+    )
     for mode in ("incremental", "reconcile"):
         session = _gallery()
         corrected = replace(original, token=mode, revision="new", mode=mode, constraints=owner)
@@ -193,7 +196,10 @@ def _corrections() -> None:
                and all("possible-repeat" not in result.review.get(k, ()) for k in ("b1", "b2")),
                "C3 correction")
         _check(_gallery().propose(corrected) == result, "C3 corrected replay")
-        for i, forbidden in enumerate(((("b1", "b3"),), (("b2", "w"), ("w", "b3")))):
+        for i, forbidden in enumerate((
+            (g.ObservationPair(first="b1", second="b3"),),
+            (g.ObservationPair(first="b2", second="w"), g.ObservationPair(first="w", second="b3")),
+        )):
             bad = replace(corrected, revision=f"conflict{i}",
                           constraints=replace(owner, links=owner.links + forbidden))
             _check(session.propose(bad) == g.ProposeFailure(

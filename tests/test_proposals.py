@@ -10,6 +10,7 @@ import pytest
 import gpu_accelerated_face_detection as package
 from gpu_accelerated_face_detection import gallery
 from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, Space
+from gpu_accelerated_face_detection.gallery import ObservationPair, PersonConstraint
 
 
 THRESHOLDS = (("linkage", .8), ("attachment", .8), ("margin", .05), ("support", 2))
@@ -70,9 +71,14 @@ def face(key, score=1., tier="clear"):
     )
 
 
+def owner_pair(first, second):
+    """Build an unordered owner fact for synthetic observation IDs."""
+    return ObservationPair(first=first, second=second)
+
+
 def known(prototypes, **changes):
     return gallery.Constraints(memberships=tuple(
-        (key, person) for person, keys in prototypes.items() for key in keys
+        PersonConstraint(observation=key, person=person) for person, keys in prototypes.items() for key in keys
     ), **changes)
 
 
@@ -92,7 +98,9 @@ def test_winner_support_runner_below_cutoff_and_correction(tier, mode):
     for score in (.79, .82):
         disputed = provider.propose(replace(sample, rows=rows | {"c": face("c", score)}))
         assert disputed.unassigned == ("q",) and "margin" in disputed.review["q"]
-    held = provider.propose(replace(sample, constraints=known(prototypes, rejections=(("q", "P"),))))
+    held = provider.propose(replace(sample, constraints=known(
+        prototypes, rejections=(PersonConstraint(observation="q", person="P"),),
+    )))
     assert held.unassigned == ("q",)
     rows.update(c=face("c", .74), d=face("d", .73))
     result = provider.propose(sample)
@@ -102,12 +110,17 @@ def test_winner_support_runner_below_cutoff_and_correction(tier, mode):
     evidence, = group.scores
     assert (evidence.kind, evidence.first, evidence.second) == ("attachment", "q", "a")
     assert evidence.score == pytest.approx(.82)
-    for conflict in ({"rejections": (("q", "P"),)}, {"separations": (("q", "b"),)}):
+    for conflict in (
+        {"rejections": (PersonConstraint(observation="q", person="P"),)},
+        {"separations": (owner_pair("q", "b"),)},
+    ):
         corrected = provider.propose(replace(sample, constraints=known(prototypes, **conflict)))
         assert corrected.unassigned == ("q",)
     # A rejected competitor is no longer a compatible runner.
     rows.update(c=face("c", .83))
-    corrected = provider.propose(replace(sample, constraints=known(prototypes, rejections=(("q", "Q"),))))
+    corrected = provider.propose(replace(sample, constraints=known(
+        prototypes, rejections=(PersonConstraint(observation="q", person="Q"),),
+    )))
     assert membership(corrected)["P"] == ("a", "b", "q")
 
 
@@ -122,7 +135,7 @@ def test_possible_repeat_competes_without_automatic_attachment(mode, p_score, ex
     rows = {k: face(k, s) for k, s in zip("abcd", (p_score, p_score - .01, .93, .92))}
     rows.update(q=face("scene"), reflection=face("scene"))
     hint = Pair(first="q", second="reflection", kind="possible-repeat")
-    owner = known(prototypes, links=(("reflection", "a"),))
+    owner = known(prototypes, links=(owner_pair("reflection", "a"),))
     sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode, pairs=(hint,))
     provider = session()
     result = provider.propose(sample)
@@ -145,18 +158,21 @@ def test_repeat_exception_is_pair_specific_after_owner_closure(mode):
     rows = {k: face(k, s) for k, s in zip("abcd", (.91, .90, .93, .92))}
     rows.update(q=face("scene"), reflection=face("scene"), linked=face("other"))
     hint = Pair(first="q", second="reflection", kind="possible-repeat")
-    owner = known(prototypes, links=(("reflection", "a"), ("q", "linked")))
+    owner = known(prototypes, links=(owner_pair("reflection", "a"), owner_pair("q", "linked")))
     sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode, pairs=(hint,))
     provider = session()
     held = provider.propose(sample)
     assert membership(held)[None] == ("linked", "q")
     assert "margin" in held.review["linked"]
-    for constraint in (dict(rejections=(("linked", "P"),)), dict(separations=(("linked", "b"),))):
+    for constraint in (
+        dict(rejections=(PersonConstraint(observation="linked", person="P"),)),
+        dict(separations=(owner_pair("linked", "b"),)),
+    ):
         excluded = provider.propose(replace(sample, constraints=replace(owner, **constraint)))
         assert membership(excluded)["Q"] == ("c", "d", "linked", "q")
         assert excluded.review == {}
     linked = provider.propose(replace(sample, constraints=replace(
-        owner, links=owner.links + (("linked", "b"),),
+        owner, links=owner.links + (owner_pair("linked", "b"),),
     )))
     assert membership(linked)["P"] == ("a", "b", "linked", "q", "reflection")
     assert linked.review == {}
@@ -193,12 +209,37 @@ def test_burst_and_photo_repetitions_do_not_supply_independent_support():
             assert result.groups[0].exemplars == ("a0",)
 
 
+def test_person_rejection_does_not_reject_an_observation_with_the_same_id():
+    rows = {k: face(k) for k in ("a", "b", "q", "P")}
+    prototypes = {"P": ("a", "b")}
+    facts = known(prototypes, rejections=(PersonConstraint(person="P", observation="q"),))
+    sample = request(rows, prototypes=prototypes, constraints=facts, mode="incremental")
+    provider = session()
+    result = provider.propose(sample)
+    assert membership(result) == {"P": ("P", "a", "b")}
+    assert result.unassigned == ("q",)
+    for bad in (
+        replace(facts, rejections=(("P", "q"),)),
+        replace(facts, links=(("a", "b"),)),
+        replace(facts, separations=(("a", "q"),)),
+        replace(facts, links=facts.rejections),
+        replace(facts, separations=(Pair(first="a", second="q", kind="distinct"),)),
+        replace(facts, memberships=(owner_pair("a", "P"),)),
+    ):
+        failure = provider.propose(replace(sample, constraints=bad))
+        assert (failure.status, failure.reason) == ("invalid-input", "invalid-gallery")
+
+
 def test_positive_closure_and_contradiction_are_atomic():
     rows = {k: face(k) for k in "abc"}
-    sample = request(rows, constraints=gallery.Constraints(links=(("a", "b"), ("b", "c"))))
+    sample = request(rows, constraints=gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("b", "c"))))
     assert membership(session().propose(sample)) == {None: ("a", "b", "c")}
-    for bad in (dict(separations=(("a", "c"),)), dict(memberships=(("a", "P"), ("c", "Q"))),
-                dict(memberships=(("a", "P"),), rejections=(("c", "P"),))):
+    a = PersonConstraint(observation="a", person="P")
+    for bad in (
+        dict(separations=(owner_pair("a", "c"),)),
+        dict(memberships=(a, PersonConstraint(observation="c", person="Q"))),
+        dict(memberships=(a,), rejections=(PersonConstraint(observation="c", person="P"),)),
+    ):
         result = session().propose(replace(sample, constraints=replace(sample.constraints, **bad)))
         assert (result.status, result.reason) == ("invalid-input", "contradictory-constraints")
         assert not hasattr(result, "groups")
@@ -233,8 +274,8 @@ def test_shared_events_cannot_displace_independent_neighbors(pairs, extra):
             rows[key] = replace(face(key, math.cos(math.radians(extra))), burst="3")
             links.append((name + "1", key))
     owner = gallery.Constraints(
-        links=tuple(links),
-        separations=tuple((k, name + "1") for name in pairs for k in ("z" if name == "a" else "qz")),
+        links=tuple(owner_pair(a, b) for a, b in links),
+        separations=tuple(owner_pair(k, name + "1") for name in pairs for k in ("z" if name == "a" else "qz")),
     )
     sample = request(rows, constraints=owner)
     result = provider.propose(sample)
@@ -271,7 +312,7 @@ def test_shared_burst_cannot_bridge_contracted_cores(middle, last, joined):
 def test_independent_burst_mean_controls_evidence_cutoff_and_priority():
     rows = angles(15, 35, 35, 55)
     rows["c"] = replace(rows["c"], burst="b")
-    owner = gallery.Constraints(links=(("a", "b"), ("c", "d")))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("c", "d")))
     vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
     # The full mean is .911, but assigning the shared burst to only
     # one side gives .853. Use the lower of the two direct reductions.
@@ -285,7 +326,7 @@ def test_independent_burst_mean_controls_evidence_cutoff_and_priority():
     refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
     assert partition(refused) == {tuple("ab"), tuple("cd")}
     # .893 beats independent .853 but loses to the inflated full mean.
-    competing = replace(owner, separations=(("d", "e"),))
+    competing = replace(owner, separations=(owner_pair("d", "e"),))
     result = session().propose(request(rows | {"e": face("e")}, constraints=competing))
     assert partition(result) == {tuple("abe"), tuple("cd")}
 
@@ -294,7 +335,7 @@ def test_minority_independent_event_keeps_inclusive_cutoff():
     rows = angles(0, 0, 30, 0, 0)
     rows["d"] = replace(rows["d"], burst="a")
     rows["e"] = replace(rows["e"], burst="b")
-    owner = gallery.Constraints(links=(("a", "b"), ("a", "c"), ("d", "e")))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("a", "c"), owner_pair("d", "e")))
     sample = request(rows, constraints=owner)
     # Only c is independent. Both d and e are the x unit vector.
     expected = struct.unpack("<ff", rows["c"].vectors["x"])[0]
@@ -312,7 +353,7 @@ def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wi
     for first, second, other, query in permutations("abcd"):
         rows = {k: replace(face(k, s), burst="B") for k, s in zip((first, second, other), scores)}
         rows[query] = face(query)
-        owner = gallery.Constraints(links=((first, second),), separations=((second, other),))
+        owner = gallery.Constraints(links=(owner_pair(first, second),), separations=(owner_pair(second, other),))
         result = provider.propose(request(rows, constraints=owner))
         winner = (first, second, query) if linked_wins else (other, query)
         assert tuple(sorted(winner)) in partition(result)
@@ -396,7 +437,7 @@ def test_equivalent_alternatives_keep_linkage_quadratic(monkeypatch, linked, rep
             for pair in links:
                 for key in pair[:shared]:
                     rows[key] = replace(rows[key], burst="S")
-    owner = gallery.Constraints(links=links)
+    owner = gallery.Constraints(links=tuple(owner_pair(a, b) for a, b in links))
     direct = _proposals._dot
     calls = 0
 
@@ -451,7 +492,7 @@ def test_equivalent_alternatives_with_distinct_shared_events(monkeypatch, anchor
         return direct(*args)
 
     monkeypatch.setattr(_proposals, "_dot", count)
-    owner = gallery.Constraints(links=tuple(links))
+    owner = gallery.Constraints(links=tuple(owner_pair(a, b) for a, b in links))
     result = session().propose(request(rows, constraints=owner))
     assert partition(result) == {tuple(sorted(rows))}
     if variation:
@@ -482,7 +523,7 @@ def test_equal_overlap_counts_keep_distinct_dropped_vectors(winner, other, close
         rows["b"] = replace(rows["b"], vectors={"x": struct.pack("<ff", 1., 2**-50)})
     rows[winner] = replace(rows[winner], burst="a" if close else "b")
     rows[other] = replace(rows[other], burst="b" if close else "a")
-    owner = gallery.Constraints(links=(("a", "b"),), separations=(("c", "d"),))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"),), separations=(owner_pair("c", "d"),))
     vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
     dots = [math.sumprod(vectors[k], vectors[winner]) for k in "ab"]
     expected = math.fsum(dots) / 2
@@ -495,7 +536,7 @@ def test_equal_overlap_counts_keep_distinct_dropped_vectors(winner, other, close
 def test_uniform_equal_shapes_keep_distinct_close_dots():
     rows = angles(20, 0, 0)
     rows["c"] = replace(rows["c"], vectors={"x": struct.pack("<ff", 1., 2**-50)})
-    owner = gallery.Constraints(separations=(("b", "c"),))
+    owner = gallery.Constraints(separations=(owner_pair("b", "c"),))
     expected = math.sumprod(*(struct.unpack("<ff", rows[k].vectors["x"]) for k in "ac"))
     assert expected > struct.unpack("<ff", rows["a"].vectors["x"])[0]
     result = session().propose(request(rows, constraints=owner))
@@ -513,7 +554,7 @@ def test_uniform_histogram_work_across_contractions(monkeypatch, bins, shared):
         for i in range(size):
             key = f"a{size:02}-{i}"
             rows[key] = replace(face(key), burst=str(size))
-    owner = gallery.Constraints(links=tuple(("a01-0", key) for key in list(rows)[1:]))
+    owner = gallery.Constraints(links=tuple(owner_pair("a01-0", key) for key in list(rows)[1:]))
     outside = tuple(f"b{i:03}" for i in range(len(rows)))
     for i, key in enumerate(outside):
         event = str(i + 1) if shared and i < bins else key
@@ -562,7 +603,7 @@ def test_uniform_linkage_preserves_both_roundings_and_overlap_guards(shared, rev
     # event from the two-event core lowers the result by exactly one ulp.
     dot = math.sumprod(*(struct.unpack("<ff", rows[k].vectors["x"]) for k in ("a00", "b00")))
     expected = dot if shared else math.nextafter(dot, math.inf)
-    sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
+    sample = request(rows, constraints=gallery.Constraints(links=tuple(owner_pair(a, b) for a, b in links)))
     accepted = session((("linkage", expected),) + THRESHOLDS[1:]).propose(sample)
     assert partition(accepted) == {tuple(sorted(rows))}
     evidence, = accepted.groups[0].scores
@@ -573,23 +614,29 @@ def test_uniform_linkage_preserves_both_roundings_and_overlap_guards(shared, rev
 
 
 @pytest.mark.parametrize("rejections", [
-    (), (("x1", "P"),), (("x2", "P"),), (("x1", "P"), ("x2", "P")),
-    (("x1", "P"), ("x2", "R")),
+    (),
+    (PersonConstraint(observation="x1", person="P"),),
+    (PersonConstraint(observation="x2", person="P"),),
+    (PersonConstraint(observation="x1", person="P"), PersonConstraint(observation="x2", person="P")),
+    (PersonConstraint(observation="x1", person="P"), PersonConstraint(observation="x2", person="R")),
 ])
 def test_only_active_discovery_conflicts_distinguish_repeated_frames(rejections):
     rows = {k: face(k, math.cos(math.radians(angle)))
             for k, angle in (("a", 40), ("q", 70), ("b", 74), ("p", 150), ("r", 170))}
     for key in ("x1", "x2"):
         rows[key] = replace(face(key, math.cos(math.radians(75))), burst="X")
-    owner = gallery.Constraints(memberships=(("p", "P"), ("r", "R")),
-                                separations=(("q", "b"),), rejections=rejections)
+    owner = gallery.Constraints(
+        memberships=(PersonConstraint(observation="p", person="P"),
+                     PersonConstraint(observation="r", person="R")),
+        separations=(owner_pair("q", "b"),), rejections=rejections,
+    )
     provider = session()
     bystander = rows | {"y": face("x1", -1.)}
     for current, conflicts, exchangeable in (
         (rows, (), True),
-        (bystander, (("x2", "y"),), True),
+        (bystander, (owner_pair("x2", "y"),), True),
         (bystander, (), False),
-        (rows | {"y": face("y", -1.)}, (("x2", "y"),), False),
+        (rows | {"y": face("y", -1.)}, (owner_pair("x2", "y"),), False),
     ):
         # A bystander in x1's photo distinguishes the frames unless x2
         # also conflicts with that same candidate through an owner fact.
@@ -608,7 +655,7 @@ def test_only_active_discovery_conflicts_distinguish_repeated_frames(rejections)
 def test_mutually_excluded_frames_keep_separate_votes(same_photo):
     rows = angles(1, 2)
     rows.update(x=face("scene"), y=replace(face("scene"), photo="scene" if same_photo else "other"))
-    exclusions = (("a", "b"),) if same_photo else (("a", "b"), ("x", "y"))
+    exclusions = (owner_pair("a", "b"),) if same_photo else (owner_pair("a", "b"), owner_pair("x", "y"))
     sample = request(rows, constraints=gallery.Constraints(separations=exclusions))
     result = session().propose(sample)
     assert partition(result) == {("a", "x"), ("b", "y")}
@@ -638,7 +685,7 @@ def test_reconcile_requires_all_pairs_and_checks_entire_union(degrees, expected)
         sample = request(dict(order))
         result = session().propose(sample)
         assert partition(result) == expected
-        limited = replace(sample, constraints=gallery.Constraints(separations=(("a", "c"),)))
+        limited = replace(sample, constraints=gallery.Constraints(separations=(owner_pair("a", "c"),)))
         assert partition(session().propose(limited)) == {("a", "b"), ("c",)}
 
 
@@ -649,7 +696,7 @@ def test_linkage_equal_burst_pair_mass_even_when_repeated():
             for name, value in (("x", .99), ("w", .69)):
                 key = f"{name}{i}"
                 rows[key] = replace(face(key, value), burst="X")
-        owner = gallery.Constraints(links=tuple(("y", k) for k in rows if k != "y"))
+        owner = gallery.Constraints(links=tuple(owner_pair("y", k) for k in rows if k != "y"))
         sample = request(rows | {"q": face("q")}, constraints=owner)
         assert partition(session().propose(sample)) == {tuple(sorted(rows)), ("q",)}
         accepted = session((("linkage", .75),) + THRESHOLDS[1:]).propose(sample)
@@ -661,7 +708,7 @@ def test_linkage_equal_burst_pair_mass_even_when_repeated():
 def test_missing_burst_on_one_original_cannot_seed_a_shared_event():
     rows = {"b1": replace(face("B"), burst="S"), "b2": replace(face("B"), burst=None),
             "q": replace(face("Q"), burst="S")}
-    owner = gallery.Constraints(links=(("b1", "b2"),))
+    owner = gallery.Constraints(links=(owner_pair("b1", "b2"),))
     provider = session()
     expected = provider.propose(request(rows | {"b2": rows["b1"]}, constraints=owner))
     assert partition(expected) == {("b1", "b2"), ("q",)}
@@ -676,7 +723,7 @@ def test_missing_local_label_cannot_turn_disagreement_into_an_independent_event(
     rows = {k: replace(face(k), burst=event) for k, event in zip("abcd", "STST")}
     rows["x"] = replace(face("B"), burst=None)
     rows.update({k: replace(face("B", tier="unusable"), burst=k) for k in labels})
-    owner = gallery.Constraints(links=(("a", "b"), ("a", "x"), ("c", "d")))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("a", "x"), owner_pair("c", "d")))
     provider = session()
     result = provider.propose(request(rows, constraints=owner))
     # Only a wholly unknown original may add a tentative independent event.
@@ -696,7 +743,7 @@ def test_missing_local_label_cannot_turn_disagreement_into_an_independent_event(
 def test_one_original_contributes_one_pair_mean_even_without_a_burst(burst):
     rows = {"b1": replace(face("B"), burst=burst), "b2": replace(face("B", .3), burst=None),
             "c": face("C"), "q": face("Q")}
-    owner = gallery.Constraints(links=(("b1", "b2"), ("b2", "c")))
+    owner = gallery.Constraints(links=(owner_pair("b1", "b2"), owner_pair("b2", "c")))
     provider = session()
     for order in permutations(rows.items()):
         result = provider.propose(request(dict(order), constraints=owner))
@@ -724,7 +771,7 @@ def test_photo_label_informs_only_supplied_prototypes_without_linking_people():
 def test_disputed_photo_holds_anonymous_component_and_cannot_supply_support(mode):
     rows = {"a": face("B"), "b": replace(face("B"), burst="S"), "c": face("C"), "q": face("Q")}
     provider = session()
-    owner = gallery.Constraints(links=(("a", "b"), ("b", "c")))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("b", "c")))
     held = provider.propose(request(rows, constraints=owner, mode=mode))
     assert partition(held) == {("a", "b", "c"), ("q",)}
     for key in "abc":
@@ -767,7 +814,7 @@ def test_confirmed_dispute_flags_only_affected_rows_and_keeps_best_score(mode):
             "c": face("C", .92), "d": face("D", .91), "q": face("Q"),
             "x": replace(face("B", tier="unusable"), burst=None), "y": face("B", .8)}
     prototypes = {"P": ("a", "b", "c", "d"), "R": ("y",)}
-    owner = known(prototypes, links=(("x", "a"),))
+    owner = known(prototypes, links=(owner_pair("x", "a"),))
     sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode)
     provider = session()
     result = provider.propose(sample)
@@ -789,7 +836,7 @@ def test_disputed_prototype_still_competes_without_erasing_another_person():
         held = provider.propose(sample)
         assert held.unassigned == ("q",) and held.review["q"] == ("margin",)
         corrected = provider.propose(replace(sample, constraints=known(
-            prototypes, rejections=(("q", "P"),),
+            prototypes, rejections=(PersonConstraint(observation="q", person="P"),),
         )))
         assert membership(corrected)["Q"] == ("d", "e", "q")
 
@@ -806,7 +853,7 @@ def test_c3_replay_and_correct_without_stale_or_weak_bridge():
     assert late.unassigned == ("b1", "b2", "b3", "w")
     assert all("possible-repeat" in late.review[k] for k in ("b1", "b2"))
     corrected = replace(sample, revision="r2", constraints=gallery.Constraints(
-        links=(("b1", "b2"),), separations=(("b1", "b3"),),
+        links=(owner_pair("b1", "b2"),), separations=(owner_pair("b1", "b3"),),
     ))
     provider = session()
     for order in permutations(rows.items()):
@@ -816,7 +863,7 @@ def test_c3_replay_and_correct_without_stale_or_weak_bridge():
         assert result.groups[0].exemplars == ("b1",)
         assert "possible-repeat" not in result.review.get("b1", ())
     assert provider.propose(sample) == late
-    linked = replace(corrected, constraints=gallery.Constraints(links=(("b1", "b3"),)))
+    linked = replace(corrected, constraints=gallery.Constraints(links=(owner_pair("b1", "b3"),)))
     assert ("b1", "b3") in partition(provider.propose(linked))
 
 
@@ -836,7 +883,7 @@ def test_missing_branches_and_inspection_tiers_survive_even_inside_owner_links()
     rows["b"] = replace(rows["b"], vectors={})
     rows["c"] = replace(rows["c"], tier="uncertain")
     rows["d"] = replace(rows["d"], tier="unusable")
-    result = session().propose(request(rows, constraints=gallery.Constraints(links=(("a", "b"),))))
+    result = session().propose(request(rows, constraints=gallery.Constraints(links=(owner_pair("a", "b"),))))
     assert partition(result) == {("a", "b"), ("c",), ("d",)}
     assert result.groups[0].exemplars == ("a",)
     assert result.review == {"b": ("missing-branch",), "c": ("uncertain",), "d": ("unusable",)}
@@ -856,7 +903,8 @@ def test_all_separation_graphs_on_three_vertices():
         expected = next(p for p in partitions if not any(
             x in group and y in group for x, y in forbidden for group in p
         ))
-        sample = request(angles(0, 5, 14), constraints=gallery.Constraints(separations=forbidden))
+        constraints = gallery.Constraints(separations=tuple(owner_pair(a, b) for a, b in forbidden))
+        sample = request(angles(0, 5, 14), constraints=constraints)
         assert partition(session().propose(sample)) == expected
 
 
@@ -874,7 +922,9 @@ def test_unknown_burst_is_tentative_and_single_event_cannot_seed():
 
 def test_near_boundary_all_pair_mean_includes_non_neighbors():
     rows = angles(0, 3, 10, 25, 30, 55)
-    owner = gallery.Constraints(links=(("a", "b"), ("a", "c"), ("d", "e"), ("e", "f")))
+    owner = gallery.Constraints(links=(
+        owner_pair("a", "b"), owner_pair("a", "c"), owner_pair("d", "e"), owner_pair("e", "f"),
+    ))
     sample = request(rows, constraints=owner)
     vectors = {k: struct.unpack("<ff", row.vectors["x"]) for k, row in rows.items()}
     expected = math.fsum(math.sumprod(vectors[a], vectors[b]) for a in "abc" for b in "def") / 9
@@ -895,7 +945,7 @@ def test_no_provisional_teaching_or_cross_component_exclusion_bypass():
             "c": face("c", .73, "weak")}
     # z and c are closer to each other than c to either confirmed example.
     sample = request(rows, prototypes=prototypes, constraints=known(
-        prototypes, separations=(("a", "z"), ("b", "a")),
+        prototypes, separations=(owner_pair("a", "z"), owner_pair("b", "a")),
     ))
     result = session().propose(sample)
     assert membership(result) == {"P": ("b", "u", "v", "z")}
@@ -919,8 +969,8 @@ def test_partial_linked_agreement_is_held_with_actual_reason(tier, mode, angle, 
     for key in "cd":
         rows[key] = replace(rows[key], tier=tier)
     # e would link to c and d if partial agreement allowed discovery.
-    owner = known(prototypes, links=(("c", "d"),),
-                  rejections=tuple(("e", person) for person in prototypes))
+    owner = known(prototypes, links=(owner_pair("c", "d"),),
+                  rejections=tuple(PersonConstraint(observation="e", person=person) for person in prototypes))
     sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode)
     provider = session()
     result = provider.propose(sample)
@@ -928,7 +978,7 @@ def test_partial_linked_agreement_is_held_with_actual_reason(tier, mode, angle, 
     assert result.unassigned == ("e",)
     assert result.review["c"] == result.review["d"] == (reason,)
     assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
-        owner, memberships=owner.memberships[::-1], links=(("d", "c"),),
+        owner, memberships=owner.memberships[::-1], links=(owner_pair("d", "c"),),
     ))) == result
 
 
@@ -937,7 +987,7 @@ def test_ambiguous_clear_and_disputed_linked_queries_stay_out_of_discovery():
     rows = angles(0, 1, 60, 61)
     rows.update(q=face("q", math.cos(math.radians(30))), r=face("r", math.cos(math.radians(30))),
                 s=face("s"), t=face("t", .5))
-    sample = request(rows, prototypes=prototypes, constraints=known(prototypes, links=(("s", "t"),)))
+    sample = request(rows, prototypes=prototypes, constraints=known(prototypes, links=(owner_pair("s", "t"),)))
     result = session().propose(sample)
     assert result.unassigned == ("q", "r")
     assert partition(result) == {("a", "b"), ("c", "d"), ("s", "t"), ("q",), ("r",)}
@@ -949,7 +999,7 @@ def test_threshold_and_next_float_compare_against_direct_pair_mean():
     from random import Random
 
     generator = Random(4373)
-    owner = gallery.Constraints(links=(("a", "b"), ("b", "c"), ("d", "e")))
+    owner = gallery.Constraints(links=(owner_pair("a", "b"), owner_pair("b", "c"), owner_pair("d", "e")))
     for _ in range(12):
         rows = {}
         for key in "abcde":
@@ -971,7 +1021,10 @@ def test_close_linkage_competitors_use_direct_scores_then_id():
     from random import Random
 
     generator = Random(4373)
-    owner = gallery.Constraints(links=(("a", "b"), ("b", "c")), separations=(("d", "e"),))
+    owner = gallery.Constraints(
+        links=(owner_pair("a", "b"), owner_pair("b", "c")),
+        separations=(owner_pair("d", "e"),),
+    )
     for _ in range(5):
         rows = {}
         for key in "abc":
@@ -987,7 +1040,8 @@ def test_close_linkage_competitors_use_direct_scores_then_id():
 
 def test_invalid_prototypes_hints_policy_bindings_and_vectors_fail_atomically():
     rows = angles(0, 5)
-    sample = request(rows, constraints=gallery.Constraints(memberships=(("a", "P"),)))
+    owner = gallery.Constraints(memberships=(PersonConstraint(observation="a", person="P"),))
+    sample = request(rows, constraints=owner)
     for changes in (
         dict(mode="automatic"), dict(profile="stale"), dict(revision=""),
         dict(pairs=(Pair(first="a", second="b", kind="distinct"),)),

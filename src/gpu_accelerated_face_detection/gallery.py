@@ -27,6 +27,22 @@ class Query:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class ObservationPair:
+    """Two distinct observation IDs in an unordered owner decision."""
+
+    first: str
+    second: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class PersonConstraint:
+    """An observation and a canonical person ID, even if spelled identically."""
+
+    observation: str
+    person: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class Constraints:
     """Owner decisions only. Links and separations join observation IDs.
 
@@ -36,10 +52,10 @@ class Constraints:
     Links and memberships compose transitively. Negative edges do not.
     """
 
-    links: tuple[tuple[str, str], ...] = ()
-    separations: tuple[tuple[str, str], ...] = ()
-    memberships: tuple[tuple[str, str], ...] = ()
-    rejections: tuple[tuple[str, str], ...] = ()
+    links: tuple[ObservationPair, ...] = ()
+    separations: tuple[ObservationPair, ...] = ()
+    memberships: tuple[PersonConstraint, ...] = ()
+    rejections: tuple[PersonConstraint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)

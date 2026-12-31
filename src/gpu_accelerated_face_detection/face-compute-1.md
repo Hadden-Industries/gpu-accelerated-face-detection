@@ -85,9 +85,15 @@ renormalization. No calibration or device parity tolerance is implied.
 Both gallery requests bind an immutable scoped `revision`, policy ID,
 `rows` keyed by observation ID, remapped pairs and `Constraints`.
 Each row contains photo ID, tier, space-keyed vectors and optional reliable
-burst ID. Links join observations and memberships associate observations
-with canonical person IDs. Their closure is transitive. Separations between
-observations and rejections of people constrain the resulting components.
+burst ID. Supply tuples of `gallery.ObservationPair(first=..., second=...)`
+for `links` and `separations`. Endpoint order is immaterial. Supply tuples of
+`gallery.PersonConstraint(observation=..., person=...)` for `memberships`
+and `rejections`. Observation IDs and canonical person IDs may have the
+same spelling. Links and memberships compose transitively. Separations
+and rejections constrain the resulting components. Pair hints confer no
+owner authority. Rank and propose return `invalid-input` with reason
+`contradictory-constraints` for conflicting decisions or `invalid-gallery`
+for malformed facts, including positional tuples and duplicate entries.
 Project applicable off-gallery decisions into scope before dispatch.
 
 - Rank a `Query` with observation, photo and vectors. A missing query
