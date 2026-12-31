@@ -141,6 +141,15 @@ def test_exclude_observations_before_photo_reduction_and_report_failed_unknowns(
     run = replace(run, queries=(replace(query, hits=hits), *run.queries[1:-1], ev.Query("V", None)))
     report = ev.score(limited, run, POINT).search
     assert report.pages[0].suggestions == ("W1", "R1", "R2")
+    for maximum in (.81, .95):
+        combined = (*hits, ev.Hit("R1", maximum))
+        for order in (combined, combined[::-1]):
+            trial = replace(run, queries=(replace(query, hits=order), *run.queries[1:]))
+            if maximum == .81:
+                assert ev.score(limited, trial, POINT).search == report
+            else:
+                with pytest.raises(ValueError):
+                    ev.score(limited, trial, POINT)
     assert (report.unknown_rate, report.unknown.completed, report.empty_unknown) == (Fraction(1, 2), 1, 0)
     limited = replace(scope, probes=(replace(a, excluded=("R1", "reflection")), *rest))
     page = ev.score(limited, run, POINT).search.pages[0]
@@ -258,6 +267,9 @@ def test_relevant_original_needs_the_winning_depiction_for_identity_gain(target)
     if target is not None:
         reversed_hits = replace(dual, queries=(ev.Query("A1", hits[::-1]), unknown))
         assert frozen.compare(base, reversed_hits) == result
+        maximum = ev.Hit("R2", max(.9, target))
+        for order in ((*hits, maximum), (maximum, *hits[::-1])):
+            assert frozen.compare(base, replace(dual, queries=(ev.Query("A1", order), unknown))) == result
         with pytest.raises(ValueError):
             frozen.compare(base, replace(dual, queries=(ev.Query("A1", (ev.Hit("R2", .9),)), unknown)))
         unchanged = replace(base, queries=(ev.Query("A1", hits[:1]), unknown))
@@ -339,6 +351,63 @@ def test_contamination_across_confirmed_anchors_counts_only_original_decisions_a
         frozen.compare(base, replace(dual, links=(ev.Link("union", "EA", "R2"),)))
 
 
+@pytest.mark.parametrize(("stage", "left", "right", "a", "b"), [
+    ("decode", "U", "V", "u", "v"),
+    ("enrollment", "EA", "EB", "a", "b"),
+    ("gallery", "R2", "W1", "a", "w"),
+])
+def test_processing_swaps_keep_global_totals_but_move_cluster_losses(stage, left, right, a, b):
+    scope, run = pilot()
+    scope = replace(scope, probes=(), gallery=("R2", "W1"))
+    frozen = frozen_pilot(scope)
+
+    def outcome(success):
+        images = tuple(replace(i, detections=() if i.photo == success else None)
+                       if stage == "decode" and i.photo in (left, right) else i for i in run.images)
+        return replace(run, queries=(), images=images,
+                       enrolled=(success,) if stage == "enrollment" else (),
+                       indexed_faces=(success,) if stage == "gallery" else ())
+
+    for first, second in ((left, right), (right, left)):
+        base = outcome(first)
+        trial = replace(outcome(second), profile="dual")
+        result = frozen.compare(base, trial)
+        assert result.reference.detection == result.candidate.detection
+        assert result.reference.search == result.candidate.search
+        assert result.reference.by_event != result.candidate.by_event
+        assert result.reference.by_person != result.candidate.by_person
+        for report, success in ((result.reference, first), (result.candidate, second)):
+            for event, person in ((left, a), (right, b)):
+                for rows, key in ((report.by_event, event), (report.by_person, person)):
+                    row = next(r for r in rows if r.key == key)
+                    assert getattr(row, stage) == ev.Coverage(int(event == success), 1)
+                    if stage == "gallery":
+                        assert row.gallery_faces == row.gallery
+        recovered = tuple(replace(i, detections=(ev.Detection(box(10), .9),))
+                          if i.photo == "A2" else i for i in trial.images)
+        better = frozen.compare(base, replace(trial, images=recovered))
+        assert better.candidate.detection.primary.tp > better.reference.detection.primary.tp
+        assert not better.detection_gain
+
+
+def test_gallery_support_counts_only_each_persons_labelled_depictions():
+    faces = (ev.Face("one", box(10), "a"), ev.Face("two", box(50), "a"),
+             ev.Face("guest", box(90), "b"), ev.Face("disputed", box(130), None))
+    scope = ev.Scope((ev.Photo("p", "e", "p", faces), ev.Photo("n", "e", "n", ())),
+                     (), ("p", "n"), ())
+    images = (ev.ImageResult("p", ()), ev.ImageResult("n", None))
+    report = ev.score(scope, ev.Run("single", images, (), ("two",), (), (), 0, 1), POINT)
+    event, = report.by_event
+    people = {row.key: row for row in report.by_person}
+    assert set(people) == {"a", "b"}
+    assert event.decode == ev.Coverage(1, 2)
+    assert people["a"].decode == people["b"].decode == ev.Coverage(1, 1)
+    assert event.gallery == report.search.gallery == people["a"].gallery == ev.Coverage(1, 1)
+    assert event.gallery_faces == report.search.gallery_faces == ev.Coverage(1, 3)
+    assert people["a"].gallery_faces == ev.Coverage(1, 2)
+    assert people["b"].gallery == people["b"].gallery_faces == ev.Coverage(0, 1)
+
+
 def test_support_separates_query_failures_from_enrollment_blocked_attempts():
     scope, run = pilot()
     queries = (*run.queries[:3], ev.Query("C", run.queries[-2].hits), *run.queries[4:])
@@ -347,6 +416,7 @@ def test_support_separates_query_failures_from_enrollment_blocked_attempts():
     events = {row.key: row for row in result.by_event}
     people = {row.key: row for row in result.by_person}
     for row in (events["A1"], events["C"], people["c"]):
+        assert row.all_attempts == ev.Coverage(1, 1)
         assert row.failed_queries == 0
         assert row.enrollment_blocked == 1
     assert (events["A2"].failed_queries, events["A2"].enrollment_blocked) == (1, 0)
@@ -370,6 +440,8 @@ def test_unscorable_attempts_retain_coverage_but_never_contribute_to_retrieval()
     for report, failures in ((changes.reference, 0), (changes.candidate, 1)):
         for rows, key in ((report.by_event, "C"), (report.by_person, "c")):
             row = next(r for r in rows if r.key == key)
+            assert row.unscorable == 1
+            assert row.all_attempts == ev.Coverage(1 - failures, 1)
             assert (row.known, row.unknown, row.failed_queries, row.wrong, row.score) == (0, 0, failures, 0, None)
     hits = tuple(replace(h, score=.9) if h.photo == "R3" else h for h in run.queries[0].hits)
     dual = replace(run, profile="dual", queries=(ev.Query("A1", hits), *run.queries[1:]))
@@ -746,6 +818,15 @@ def test_indexed_extra_can_win_an_original_without_supporting_identity():
         assert result.candidate.search.macro == 1
         assert result.candidate.search.supported_macro == int(score == .95)
         assert result.retrieval_gain == (score == .95)
+        winner = known.hits[int(score == .95)]
+        maximum = ev.Hit("R3", winner.score)
+        for named in (known.hits, (winner,)):
+            for order in ((*named, maximum), (maximum, *named[::-1])):
+                assert frozen.compare(base, replace(dual, queries=(ev.Query("A1", order), unknown))) == result
+            for bad in (.8, .99):
+                with pytest.raises(ValueError):
+                    query = ev.Query("A1", (*named, replace(maximum, score=bad)))
+                    frozen.compare(base, replace(dual, queries=(query, unknown)))
     no_queries = frozen_pilot(replace(scope, probes=()))
     detector_only = no_queries.compare(replace(base, queries=()), replace(dual, queries=(), indexed_extras=None))
     assert detector_only.candidate.detection.primary.fp == 1

@@ -83,8 +83,8 @@ class Query:
     cutoff. Name the winner (ties by face ID) or supply individual scores when
     indexed identities differ, labelled and unmatched observations compete,
     or the original is partially restricted. Otherwise a single compact maximum
-    suffices. Excluded originals may be omitted. All
-    submitted scores must agree, even for excluded observations.
+    suffices. A compact score may accompany its named winner. Excluded originals
+    may be omitted. All submitted scores for the same observation must agree.
     """
 
     face: str
@@ -340,20 +340,22 @@ def _winners(hits, indexed, other, restricted, excluded, people):
         values = scores[photo]
         survivors = faces - excluded
         eligible = photo in other and bool(survivors)
-        if None in values:
-            compact = values.pop(None)
-            if values:
-                highest = max(values.values())
-                require(compact >= highest and (len(values) < len(faces) or compact == highest))
-            if eligible:
-                identities = {people.get(f) for f in faces}
-                require(photo not in restricted and len(identities) == 1)
-                winners[photo] = (compact, identities.pop())
-        elif eligible:
-            scored = survivors & values.keys()
-            require(bool(scored))
+        compact = values.pop(None, None)
+        # Optional evidence for a fully ignored original still has to agree.
+        candidates = survivors if eligible else faces
+        scored = candidates & values.keys()
+        if scored:
             winner = min(scored, key=lambda f: (-values[f], f))
-            winners[photo] = (values[winner], people.get(winner))
+            highest = values[winner]
+            if compact is None or compact == highest:
+                if eligible:
+                    winners[photo] = (highest, people.get(winner))
+                continue
+            require(compact > highest and scored != candidates)
+        if eligible:
+            identities = {people.get(f) for f in faces}
+            require(compact is not None and photo not in restricted and len(identities) == 1)
+            winners[photo] = (compact, identities.pop())
     return winners
 
 
@@ -382,19 +384,40 @@ def _extras(run: Run, gallery: set[str], truth: dict[str, tuple[Photo, Face]],
     return extras
 
 
+@dataclass(slots=True, repr=False)
+class _Processing:
+    """Validated original and labelled face outcomes, before extra competitors."""
+
+    decoded: set[str]
+    anchors: set[str]
+    enrolled: set[str]
+    gallery_photo: dict[str, str]
+    indexed: set[str]
+
+    def coverage(self, faces) -> tuple[Coverage, Coverage, Coverage]:
+        anchors = self.anchors.intersection(faces)
+        attempts = self.gallery_photo.keys() & faces
+        successful = attempts & self.indexed
+        return (
+            Coverage(len(anchors & self.enrolled), len(anchors)),
+            Coverage(len({self.gallery_photo[f] for f in successful}),
+                     len({self.gallery_photo[f] for f in attempts})),
+            Coverage(len(successful), len(attempts)),
+        )
+
+
 def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
             truth: dict[str, tuple[Photo, Face]], decisions: _Decisions,
-            detection: DetectionReport, unmatched: dict[str, set[Box]], *, combined: bool) -> Search:
+            detection: DetectionReport, unmatched: dict[str, set[Box]], processing: _Processing,
+            *, combined: bool) -> Search:
     """Check all submitted scores before excluding observations or truncating pages."""
-    enrolled, indexed_faces = unique(run.enrolled), unique(run.indexed_faces)
+    enrolled, indexed_faces = processing.enrolled, processing.indexed
     gallery = unique(scope.gallery)
-    attempts = {key for key, (p, f) in truth.items() if p.id in gallery and f.person is not None}
-    require(enrolled <= decisions.members.keys() & observed)
-    require(indexed_faces <= attempts & observed)
+    require(enrolled <= processing.anchors & observed)
+    require(indexed_faces <= processing.gallery_photo.keys() & observed)
     indexed = defaultdict(set)
     for key in indexed_faces:
         indexed[truth[key][0].id].add(key)
-    gallery_coverage = Coverage(len(indexed), len({truth[key][0].id for key in attempts}))
     people = {key: truth[key][1].person for key in indexed_faces}
     for extra in _extras(run, gallery, truth, detection, unmatched, required=combined and bool(scope.probes)):
         indexed[extra.photo].add(extra.id)
@@ -421,8 +444,7 @@ def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
         pages.append(Page(face.id, face.person, photo.event, probe.kind, hits is not None, available,
                           available and bool(winners), len(relevant), page, len(ranks),
                           ranks[0] if ranks else None, supported))
-    return Search(tuple(pages), Coverage(len(enrolled), len(scope.enrollment)),
-                  gallery_coverage, Coverage(len(indexed_faces), len(attempts)))
+    return Search(tuple(pages), *processing.coverage(truth.keys()))
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -444,6 +466,9 @@ class Support:
     """Raw cluster support and mean known-query score, without independence assumptions.
 
     False positives belong to events. Both counts are None for person rows.
+    Decode counts originals. Enrollment and gallery_faces count labelled attempts.
+    Gallery counts distinct originals with a labelled attempt in this row, credited
+    only when at least one of those attempts succeeds.
     All probes count, including unscorable ones. Only incomplete queries fail.
     Enrollment blocks a completed query when its page remains unavailable.
     """
@@ -454,15 +479,25 @@ class Support:
     misses: int
     primary_fp: int | None
     strict_fp: int | None
+    decode: Coverage
+    enrollment: Coverage
+    gallery: Coverage
+    gallery_faces: Coverage
     known: int
     unknown: int
+    unscorable: int
     failed_queries: int
     enrollment_blocked: int
     wrong: int
     score: Fraction | None
 
+    @property
+    def all_attempts(self) -> Coverage:
+        total = self.known + self.unknown + self.unscorable
+        return Coverage(total - self.failed_queries, total)
 
-def _support_rows(scope: Scope, detection: DetectionReport, search: Search,
+
+def _support_rows(scope: Scope, detection: DetectionReport, search: Search, processing: _Processing,
                   by: Literal["event", "person"]) -> tuple[Support, ...]:
     """Count repeated depictions separately from canonical originals."""
     photos, faces, pages = defaultdict(set), defaultdict(list), defaultdict(list)
@@ -487,7 +522,10 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search,
             sum(f not in detection.primary.matched for f in faces[key]),
             sum(primary[p] for p in originals) if by == "event" else None,
             sum(strict[p] for p in originals) if by == "event" else None,
+            Coverage(len(originals & processing.decoded), len(originals)),
+            *processing.coverage(faces[key]),
             len(scores), sum(p.kind == "unknown" for p in pages[key]),
+            sum(p.kind == "unscorable" for p in pages[key]),
             sum(not p.completed for p in pages[key]),
             sum(p.completed and not p.available for p in pages[key]),
             sum(p.wrong for p in pages[key]), mean(scores) if scores else None,
@@ -510,18 +548,22 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
     require(type(run.reviews) is int and run.reviews >= 0)
     require(type(run.peak_bytes) is int and run.peak_bytes > 0)
     detection, unmatched = detect_with_unmatched(scope.photos, run.images, point.detection)
+    decoded = {i.photo for i in run.images if i.detections is not None}
     observed = detection.primary.matched
     if not combined:
-        decoded = {i.photo for i in run.images if i.detections is not None}
         observed = frozenset(f.id for p in scope.photos if p.id in decoded for f in p.faces)
     truth = labels(scope.photos)
     decisions = _decisions(scope, truth)
+    gallery = unique(scope.gallery)
+    attempts = {key: p.id for key, (p, f) in truth.items() if p.id in gallery and f.person is not None}
+    processing = _Processing(decoded, set(decisions.members), unique(run.enrolled),
+                             attempts, unique(run.indexed_faces))
     search = _search(scope, run, number(point.suggestion), observed, truth, decisions,
-                     detection, unmatched, combined=combined)
+                     detection, unmatched, processing, combined=combined)
     groups = _groups(scope, run, observed, truth, decisions, combined=combined)
     return Report(detection, search, groups, Fraction(100 * run.reviews, len(scope.photos)), run.peak_bytes,
-                  _support_rows(scope, detection, search, "event"),
-                  _support_rows(scope, detection, search, "person"), scope.cohort)
+                  _support_rows(scope, detection, search, processing, "event"),
+                  _support_rows(scope, detection, search, processing, "person"), scope.cohort)
 
 
 @dataclass(frozen=True, slots=True)
