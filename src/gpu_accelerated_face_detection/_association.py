@@ -1,13 +1,12 @@
-"""Native window traversal and cross-pass association in upright coordinates."""
+"""Cross-pass assignment of projected detections in upright coordinates."""
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import groupby
 import math
+from typing import TYPE_CHECKING
 
 import networkx as nx
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -15,26 +14,9 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
 
 from ._session import _SolverLimit
-from .analysis import ReferenceSettings
 
-
-@dataclass(frozen=True, slots=True)
-class Detection:
-    """Keep projected proposals exact through association and weighted fusion."""
-
-    box: tuple[Fraction, Fraction, Fraction, Fraction]
-    landmarks: tuple[tuple[Fraction, Fraction], ...] | None
-    score: float
-    source: int
-    # Upright rounding intervals for detector x, y, width and height.
-    intervals: tuple[tuple[Fraction, Fraction], ...] = ()
-
-
-def origins(length: int) -> Iterator[int]:
-    """Shift the last native window flush with the border exactly once."""
-    last = max(0, length - 1280)
-    yield from range(0, last, 1024)
-    yield last
+if TYPE_CHECKING:
+    from ._detection import Detection
 
 
 def _compatible(a: Detection, b: Detection, minimum_iou: Fraction, point_tolerance: Fraction) -> bool:
@@ -60,24 +42,6 @@ def _compatible(a: Detection, b: Detection, minimum_iou: Fraction, point_toleran
     limit_squared = (point_tolerance * min(r-x, d-y, s-u, t-v))**2
     return all((px-qx)**2 + (py-qy)**2 <= limit_squared
                for (px, py), (qx, qy) in zip(a.landmarks, b.landmarks))
-
-
-def _merge(group: list[Detection], weighted: bool) -> Detection:
-    """Prefer usable geometry. Fuse only complete, corresponding points."""
-    usable = [face for face in group if face.landmarks is not None]
-    best = max(usable or group, key=lambda face: face.score)
-    if not weighted or len(usable) < 2 or not best.score:
-        return best
-    weights = [Fraction(face.score) for face in usable]
-    total = sum(weights)
-
-    def average(values):
-        return sum(weight * v for weight, v in zip(weights, values)) / total
-
-    box = tuple(map(average, zip(*(face.box for face in usable))))
-    points = tuple(tuple(map(average, zip(*column)))
-                   for column in zip(*(face.landmarks for face in usable)))
-    return Detection(box, points, best.score, best.source)
 
 
 def _distance(a: Detection, b: Detection) -> float:
@@ -615,25 +579,3 @@ def _groups(faces, settings, check):
         from ._assignment_worker import solve
         return solve(sources, matches, check)
     return _partition(sources, matches, parts, check)
-
-
-def associate(
-    proposals: Iterable[Detection], settings: ReferenceSettings, check: Callable[[], None],
-) -> Iterator[Detection]:
-    """Resolve ties independently of detector row order and fuse in the caller."""
-    if not settings.tiles:
-        yield from proposals
-        return
-    faces = sorted(proposals, key=lambda face: (
-        face.source, face.box, face.landmarks or (), -face.score, face.intervals,
-    ))
-    # Source is the primary sort key. A single pass cannot have any edges.
-    if not faces or faces[0].source == faces[-1].source:
-        for face in faces:
-            check()
-            yield face
-        return
-    groups = _groups(faces, settings, check)
-    for anchor in sorted(groups):
-        check()
-        yield _merge([faces[index] for index in groups[anchor]], settings.weighted)

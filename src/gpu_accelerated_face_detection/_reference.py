@@ -9,7 +9,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
-from ._association import Detection, associate, origins
+from ._detection import Detection, associate, origins
 from .analysis import Description, Geometry, MissingReason, Observation, QualityCues
 
 

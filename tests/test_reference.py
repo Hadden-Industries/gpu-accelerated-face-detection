@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -1480,7 +1481,8 @@ def test_fp32_mixed_checkerboard(monkeypatch):
 @pytest.mark.parametrize("layout", ["horizontal", "vertical", "checkerboard", "shared"])
 def test_disjoint_tile_search_work(layout):
     """Doubling proposals in disjoint bands or checkerboards must avoid a pairwise scan."""
-    from gpu_accelerated_face_detection._association import Detection, _prior_matches
+    from gpu_accelerated_face_detection._association import _prior_matches
+    from gpu_accelerated_face_detection._detection import Detection
 
     comparisons = 0
 
@@ -1532,6 +1534,7 @@ def test_disjoint_tile_search_work(layout):
 def test_sweep_matches_exhaustive_geometry(monkeypatch):
     """Exercise exact cell overlap, strict contact, expiration and repeated sources."""
     from gpu_accelerated_face_detection import _association
+    from gpu_accelerated_face_detection._detection import Detection, associate
 
     settings = analysis.ReferenceSettings(tiles=True, minimum_iou=.7, point_tolerance=.08)
     step = Fraction(1, 2**60)
@@ -1539,7 +1542,7 @@ def test_sweep_matches_exhaustive_geometry(monkeypatch):
     def proposal(source, x, y, complete):
         box = (x, y, x+step, y+step)
         cells = tuple((v-step, v+step) for v in (x, y, step, step))
-        return _association.Detection(box, ((x, y),)*5 if complete else None, .5, source, cells)
+        return Detection(box, ((x, y),)*5 if complete else None, .5, source, cells)
 
     faces = [proposal(source, 1+x*step, 1+y*step, complete)
              for source, complete in enumerate((True, False, True))
@@ -1573,9 +1576,9 @@ def test_sweep_matches_exhaustive_geometry(monkeypatch):
     assert sorted(visited) == candidates
     assert len(peers) == len(candidates)
     two_passes = [face for face in faces if face.source < 2]
-    original = list(_association.associate(two_passes, settings, lambda: None))
+    original = list(associate(two_passes, settings, lambda: None))
     shuffled = two_passes[::2] + two_passes[1::2]
-    assert list(_association.associate(shuffled, settings, lambda: None)) == original
+    assert list(associate(shuffled, settings, lambda: None)) == original
 
 
 @pytest.mark.parametrize("incomplete", [False, True])
@@ -1612,7 +1615,7 @@ def test_cancel_during_cross_pass_sweep(monkeypatch, incomplete):
 def test_tiled_single_source_checks_between_proposals():
     """Interrupt even a graph-free traversal after its first yield."""
     from concurrent.futures import CancelledError
-    from gpu_accelerated_face_detection._association import Detection, associate
+    from gpu_accelerated_face_detection._detection import Detection, associate
 
     cancelled = False
 
@@ -1958,7 +1961,7 @@ def test_joint_assignment_rejects_invalid_cost_witness(monkeypatch, change):
 ])
 def test_minimum_count_against_small_valid_subsets(passes):
     """Independently enumerate partitions of translated 100px faces at 8px tolerance."""
-    from gpu_accelerated_face_detection._association import Detection, associate
+    from gpu_accelerated_face_detection._detection import Detection, associate
 
     positions = [(source, x) for source, rows in enumerate(passes) for x in rows]
 
@@ -2075,6 +2078,41 @@ def reembed_request():
         token="again", profile=REQUEST.profile, photo="B", width=120, height=112,
         rgb=REQUEST.rgb, geometry={"second": second, "first": first}, spaces=("xy",),
     )
+
+
+def _check_missing_solver(name):
+    """Run before the first reference import in an isolated interpreter."""
+    assert name not in sys.modules
+    sys.modules[name] = None
+    request = panorama(2304)
+    seam = ([], [shifted(1050)], [shifted(26)])
+    for tiles in (False, True):
+        detector = Detector([], [], [shifted(26)], *seam, *seam) if tiles else Detector([FACE])
+        settings = dict(tiles=True, minimum_iou=.7, point_tolerance=.08) if tiles else {}
+        consumer = session(detector, Encoder(*([[1, 0]] * 12)), **settings)
+        assert consumer.describe().operations == ("analyze", "reembed")
+        assert set(consumer.reembed(reembed_request()).vectors) == {"first", "second"}
+        face, = consumer.analyze(request).observations.values()
+        if tiles:
+            assert face.box == (1050, 10, 1150, 110)
+            failed = consumer.analyze(request)
+            assert failed.status == "unavailable" and not hasattr(failed, "observations")
+            assert set(consumer.reembed(reembed_request()).vectors) == {"first", "second"}
+            del sys.modules[name]
+            merged, = consumer.analyze(request).observations.values()
+            assert merged.box == face.box
+            assert len(detector.calls) == 9
+
+
+@pytest.mark.parametrize("dependency", ["networkx", "scipy"])
+def test_missing_tile_solver(dependency):
+    """Only cross-pass assignment needs the solvers. A repaired session can retry."""
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c",
+         "import runpy, sys; runpy.run_path(sys.argv[1])['_check_missing_solver'](sys.argv[2])",
+         __file__, dependency], capture_output=True, text=True, timeout=30,
+    )
+    assert child.returncode == 0, child.stderr
 
 
 def test_operation_request_types_are_distinct():
