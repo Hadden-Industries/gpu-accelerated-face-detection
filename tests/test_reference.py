@@ -220,6 +220,40 @@ def test_review_overlap_of_smaller_box_at_detector_precision(x, step, reason):
     assert result.reasons == ({"1": reason} if reason else {})
 
 
+@pytest.mark.parametrize("inside", [False, True])
+def test_review_mutual_containment_uses_exact_published_centre(inside):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    first = review_row(364, side=128, shift=-14, score=.95)
+    if inside:
+        first[0] = np.nextafter(np.float32(300), np.float32(299))
+    other = review_row(350, scale=.6)
+    other[:4] = [121, 120, 118, 120]
+    # Crop origin (88, 86). The fresh hit matches both sets of landmarks.
+    detector = Detector([first], [other], [review_row(262, 214, 128)])
+    result = inspect_frame(review_reference(detector), 1000, 800, memoryview(bytes(1000*800*3)), small_edge=600)
+    left, _, right, _ = result.observations["1"].box
+    assert (Fraction(left)+Fraction(right))/2 == 300-Fraction(1, 2**46)
+    assert result.suppressed == ({"1": "0"} if inside else {})
+    assert result.reasons == ({"1": CONFIRMED} if inside else {})
+    assert len(detector.calls) == (3 if inside else 2)
+
+
+@pytest.mark.parametrize("x", [529, 530])
+def test_review_missing_landmarks_use_exact_published_centre_distance(x):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    other = review_row(missing=True)
+    other[:4] = [263, 119, 50, 122]
+    detector = Detector([review_row(x, score=.95)], [other])
+    result = inspect_frame(review_reference(detector), 1000, 800, memoryview(bytes(1000*800*3)), small_edge=600)
+    left, _, right, _ = result.observations["1"].box
+    assert (Fraction(left)+Fraction(right))/2 == 480-Fraction(1, 2**45)
+    assert result.suppressed == ({"1": "0"} if x == 529 else {})
+    assert result.reasons == ({"1": AUTO} if x == 529 else {})
+    assert len(detector.calls) == 2
+
+
 @pytest.mark.parametrize("right,left,reason", [
     (70, 0, CONFIRMED), (70, 2.**-61, None), (90, 0, AUTO), (90, 2.**-61, CONFIRMED),
 ])

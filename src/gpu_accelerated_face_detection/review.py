@@ -10,7 +10,7 @@ from sys import maxsize
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
-from ._detection import _merge, association_groups
+from ._detection import Detection, _merge, association_groups
 from ._profile import _finite
 from ._session import _observations, _pixels, _release_tracebacks, _resource_kind, _validate_measurements
 from .analysis import AnalyzeRequest, Observation, QualityCues
@@ -145,12 +145,21 @@ def _passes(reference, image, small_edge):
             yield replace(face, source=extra)
 
 
-def _centre(box):
+def _review_detection(face, source: int) -> Detection:
+    """Lift published coordinates before any review arithmetic, even midpoint sums."""
+    left, top, right, bottom = map(Fraction, face.box)
+    points = None if face.landmarks is None else tuple(
+        (Fraction(x), Fraction(y)) for x, y in face.landmarks
+    )
+    return Detection((left, top, right, bottom), points, face.score, source)
+
+
+def _centre(box) -> tuple[Fraction, Fraction]:
     l, t, r, b = box
     return (l+r)/2, (t+b)/2
 
 
-def _covers(box, point):
+def _covers(box, point: tuple[Fraction, Fraction]) -> bool:
     l, t, r, b = box
     x, y = point
     return l <= x < r and t <= y < b
@@ -161,12 +170,12 @@ def _short_side(face):
     return min(right-left, bottom-top)
 
 
-def _distances(first, second):
+def _distances(first: Detection, second: Detection):
     return sorted((px-qx)**2+(py-qy)**2
                   for (px, py), (qx, qy) in zip(first.landmarks, second.landmarks))
 
 
-def _consistent(first, second):
+def _consistent(first: Detection, second: Detection):
     """Allow localized drift but veto displaced faces or incompatible eye lines."""
     side = max(_short_side(first), _short_side(second))
     if first.landmarks is None or second.landmarks is None:
@@ -184,7 +193,7 @@ def _consistent(first, second):
     return 4*(dx*dx+dy*dy) <= side*side and dot > 0 and abs(cross) <= dot
 
 
-def _relation(first, second):
+def _relation(first: Detection, second: Detection):
     """Classify coverage of the smaller published half-open box."""
     l, t, r, b = first.box
     x, y, u, v = second.box
@@ -194,9 +203,6 @@ def _relation(first, second):
             return "automatic"
         return "competitor"
 
-    # Even the first subtraction can erase a small offset at a cut-off.
-    l, t, r, b = map(Fraction, first.box)
-    x, y, u, v = map(Fraction, second.box)
     area = max(0, min(r, u)-max(l, x))*max(0, min(b, v)-max(t, y))
     small, large = sorted(((r-l)*(b-t), (u-x)*(v-y)))
     mutual = _covers(first.box, _centre(second.box)) and _covers(second.box, _centre(first.box))
@@ -210,7 +216,7 @@ def _relation(first, second):
     return "competitor"
 
 
-def _isolated_groups(faces, original, sources, check):
+def _isolated_groups(original, sources, check):
     """Require every competing neighbour to agree with every member.
 
     Give the sweep unique row IDs so it also finds same-pass competitors.
@@ -223,13 +229,16 @@ def _isolated_groups(faces, original, sources, check):
     from networkx.utils import UnionFind
     from ._association import _overlapping_pairs
 
-    regions = {i: face.box for i, face in enumerate(original.values())}
-    indexed = [replace(face, source=i) for i, face in enumerate(faces)]
+    indexed = []
+    for i, face in enumerate(original.values()):
+        check()
+        indexed.append(_review_detection(face, i))
+    regions = {i: face.box for i, face in enumerate(indexed)}
     parts = UnionFind()
-    degree = [0]*len(faces)
+    degree = [0]*len(indexed)
     contextual = set()
     for i, j in _overlapping_pairs(indexed, regions, check, required=regions):
-        relation = _relation(original[str(i)], original[str(j)])
+        relation = _relation(indexed[i], indexed[j])
         if relation == "incidental":
             continue
         parts.union(i, j)
@@ -241,16 +250,18 @@ def _isolated_groups(faces, original, sources, check):
     for part in parts.to_sets():
         check()
         if all(degree[i] == len(part)-1 for i in part):
-            yield sorted(part), not contextual.isdisjoint(part)
+            yield {str(i): indexed[i] for i in sorted(part)}, not contextual.isdisjoint(part)
 
 
-def _confirmed(reference, image, group, small_edge):
+def _confirmed(reference, image, group, exact, small_edge):
     """Select an existing, closely corroborated anchor. Never embed the confirmation."""
     from ._reference import _publish_geometry
 
     left, top, right, bottom = (op(values) for op, values in zip(
         (min, min, max, max), zip(*(face.box for face in group.values()))))
-    centres = [_centre(face.box) for face in group.values()]
+    # Keep the existing crop window. Only eligibility uses exact geometry.
+    union = tuple(map(Fraction, (left, top, right, bottom)))
+    centres = [_centre(face.box) for face in exact.values()]
     pad = max(right-left, bottom-top)/2
     x, y = max(0, floor(left-pad)), max(0, floor(top-pad))
     crop = image[y:ceil(bottom+pad), x:ceil(right+pad)]
@@ -268,7 +279,7 @@ def _confirmed(reference, image, group, small_edge):
     for local in reference._pass(crop, 0, 0, 0, long_edge=edge):
         l, t, r, b = local.box
         box = (l+x, t+y, r+x, b+y)
-        if not (_covers((left, top, right, bottom), _centre(box))
+        if not (_covers(union, _centre(box))
                 or any(_covers(box, point) for point in centres)):
             continue
         # Consume all rows even after a veto so malformed output still fails.
@@ -280,12 +291,15 @@ def _confirmed(reference, image, group, small_edge):
         box, points = _publish_geometry(box, points)
         if points is not None:
             hit = replace(local, box=box, landmarks=points)
-    if in_union != 1 or hit is None or not all(_covers(hit.box, point) for point in centres):
+    if in_union != 1 or hit is None:
         return None
-    if not all(_consistent(hit, face) for face in group.values()):
+    candidate = _review_detection(hit, hit.source)
+    if not all(_covers(candidate.box, point) for point in centres):
         return None
-    anchors = [key for key, face in group.items() if face.vectors
-               and 25*_distances(hit, face)[-1] <= min(_short_side(hit), _short_side(face))**2]
+    if not all(_consistent(candidate, face) for face in exact.values()):
+        return None
+    anchors = [key for key, face in exact.items() if group[key].vectors
+               and 25*_distances(candidate, face)[-1] <= min(_short_side(candidate), _short_side(face))**2]
     if not anchors:
         return None
     if reference._crop(image, hit.box, hit.landmarks, hit.score) is None:
@@ -354,13 +368,13 @@ def _inspect(
     original = _observations(rows, (), width, height, dimensions, reference.check)
     suppressed = {}
     reasons = {}
-    for indices, contextual in _isolated_groups(faces, original, sources, reference.check):
-        group = {str(i): original[str(i)] for i in indices}
+    for exact, contextual in _isolated_groups(original, sources, reference.check):
+        group = {key: original[key] for key in exact}
         anchors = [key for key, face in group.items() if face.vectors]
         if not anchors:
             continue
         if contextual:
-            best = _confirmed(reference, image, group, small_edge)
+            best = _confirmed(reference, image, group, exact, small_edge)
             reason = "cross-view-containment-confirmed"
         else:
             # Sorted original indices break score ties in both paths.
