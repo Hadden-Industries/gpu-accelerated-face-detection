@@ -127,6 +127,119 @@ def review_reference(detector, check=lambda: None):
                    minimum_iou=.7, point_tolerance=.08)._reference
 
 
+@pytest.mark.parametrize("offset", [50, 56])
+def test_review_uses_published_geometry_without_tiles(offset):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    detector = Detector([review_row()], [review_row(x=500+offset, side=120, shift=-32, scale=.5)],
+                        [review_row(208, 208)])
+    reference = session(detector, Encoder([1, 0], [1, 0]), tiles=False)._reference
+    result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert result.observations["1"].landmarks is None
+    assert result.suppressed == ({"1": "0"} if offset == 50 else {})
+    assert len(detector.calls) == (3 if offset == 50 else 2)
+
+
+@pytest.mark.parametrize("steps", [8, 2])
+def test_review_checks_native_crop_points_before_translation(steps):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    hit = review_row(300, 300, 300, scale=.8)
+    # Two distinct detector eyes can coincide in FP32 on the 600-wide
+    # crop even though translating the exact coordinates separates them.
+    eyes = np.float32(239.9) + np.array([steps, steps+1])*2.**-16
+    local = (eyes+.5)*1.25-.5
+    assert len(set(local.astype(np.float32))) == (1 if steps == 8 else 2)
+    assert len(set((local+300).astype(np.float32))) == 2
+    hit[4], hit[6] = eyes
+    detector = Detector([review_row(600, 300, 300)], [review_row(600, 300, 240, scale=.5)], [hit])
+    reference = session(detector, Encoder(*([[1, 0]]*4)), tiles=False)._reference
+    result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert result.suppressed == ({} if steps == 8 else {"1": "0"})
+
+
+@pytest.mark.parametrize("edge, small, distinct", [(1600, 480, False), (480, 400, False), (1600, 481, True)])
+def test_review_requires_distinct_clipped_input(edge, small, distinct):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    detector = Detector([review_row(400, 400, 600, scale=min(1, edge/800))],
+                        [review_row(400, 400, 480, scale=small/800)], [review_row(400, 400, 480, scale=.6)])
+    reference = session(detector, Encoder(*([[1, 0]]*4)), long_edge=edge)._reference
+    result = inspect_frame(reference, 800, 800, memoryview(bytes(800*800*3)), small_edge=small)
+    assert result.suppressed == ({"1": "0"} if distinct else {})
+    assert len(detector.calls) == (3 if distinct else 2)
+
+
+@pytest.mark.parametrize("kind", [CancelledError, RuntimeError, MemoryError])
+def test_review_retained_failure_releases_borrowed_and_computed_data(kind, monkeypatch):
+    import gc
+    import weakref
+    from gpu_accelerated_face_detection import review
+
+    refs = {}
+    signal = kind("prior diagnostic")
+    try:
+        raise signal
+    except kind:
+        history = signal.__traceback__
+
+    class Observations(dict):
+        pass
+
+    validate = review._observations
+
+    def observe(*args):
+        original = Observations(validate(*args))
+        assert all(face.vectors for face in original.values())
+        refs["original"] = weakref.ref(original)
+        return original
+
+    monkeypatch.setattr(review, "_observations", observe)
+
+    class Interrupted(Detector):
+        def detect(self, image):
+            if not self.calls:
+                refs["frame"] = weakref.ref(image)
+            if len(self.calls) == 2:
+                refs["crop"] = weakref.ref(image)
+                raise signal
+            return super().detect(image)
+
+    def inputs():
+        reference = review_reference(Interrupted([review_row()], [review_row(side=160, scale=.5)]))
+        pixels = memoryview(np.zeros(1280*800*3, np.uint8))
+        refs["reference"] = weakref.ref(reference)
+        refs["pixels"] = weakref.ref(pixels.obj)
+        return reference, 1280, 800, pixels
+
+    with pytest.raises(kind) as retained:
+        review.inspect_frame(*inputs(), small_edge=640)
+    gc.collect()
+    assert retained.value is not signal and signal.__traceback__ is history
+    assert set(refs) == {"frame", "crop", "original", "reference", "pixels"}
+    assert not [key for key, ref in refs.items() if ref() is not None]
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, CancelledError])
+def test_review_probe_sees_callers_active_exception(kind):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    def probe():
+        raise
+
+    signal = kind("caller")
+    try:
+        raise signal
+    except kind:
+        history = signal.__traceback__
+        with pytest.raises(kind) as retained:
+            inspect_frame(review_reference(Detector(), probe), 1, 1, memoryview(bytes(3)))
+        if kind is CancelledError:
+            assert retained.value is not signal and signal.__traceback__ is history
+        else:
+            assert retained.value is signal
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_review_confirms_only_with_fresh_context_and_preserves_originals(missing):
     from gpu_accelerated_face_detection.review import inspect_frame

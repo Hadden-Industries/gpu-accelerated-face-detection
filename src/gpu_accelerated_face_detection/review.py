@@ -1,13 +1,15 @@
 """Reversible frame-local duplicate suggestions for a prepared reference adapter."""
 
+from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Mapping
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from math import ceil, floor
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ._detection import _merge, association_groups
-from ._session import _observations, _pixels
+from ._session import _observations, _pixels, _release_tracebacks
 from .analysis import AnalyzeRequest, Observation
 
 if TYPE_CHECKING:
@@ -93,7 +95,7 @@ def _relation(first, second):
     return "competitor"
 
 
-def _isolated_groups(faces, sources, check):
+def _isolated_groups(faces, original, sources, check):
     """Require every competing neighbour to agree with every member.
 
     Give the sweep unique row IDs so it also finds same-pass competitors.
@@ -102,12 +104,12 @@ def _isolated_groups(faces, sources, check):
     from networkx.utils import UnionFind
     from ._association import _overlapping_pairs
 
-    regions = {i: face.box for i, face in enumerate(faces)}
+    regions = {i: face.box for i, face in enumerate(original.values())}
     indexed = [replace(face, source=i) for i, face in enumerate(faces)]
     parts = UnionFind()
     degree = [0]*len(faces)
     for i, j in _overlapping_pairs(indexed, regions, check, required=regions):
-        relation = _relation(faces[i], faces[j])
+        relation = _relation(original[str(i)], original[str(j)])
         if relation == "incidental":
             continue
         parts.union(i, j)
@@ -120,7 +122,7 @@ def _isolated_groups(faces, sources, check):
             yield sorted(part)
 
 
-def _confirmed(reference, image, group, original):
+def _confirmed(reference, image, group, small_edge):
     """Select an existing, closely corroborated anchor. Never embed the confirmation."""
     from ._reference import _publish_geometry
 
@@ -130,9 +132,18 @@ def _confirmed(reference, image, group, original):
     pad = max(right-left, bottom-top)/2
     x, y = max(0, floor(left-pad)), max(0, floor(top-pad))
     crop = image[y:ceil(bottom+pad), x:ceil(right+pad)]
+    # Native tiles always have a 1280-pixel long edge. Only global passes
+    # can repeat this window, and only if clipping restored the whole frame.
+    # For that same rectangle the effective long edge fixes both rounded axes.
+    edge = 480
+    if crop.shape == image.shape:
+        longest = max(image.shape[:2])
+        if any(min(longest, prior) == min(longest, edge)
+               for prior in (reference.settings.long_edge, small_edge) if prior is not None):
+            return None
     hit = None
     in_union = 0
-    for local in reference._pass(crop, 0, 0, 0, long_edge=480):
+    for local in reference._pass(crop, 0, 0, 0, long_edge=edge):
         l, t, r, b = local.box
         box = (l+x, t+y, r+x, b+y)
         if not (_covers((left, top, right, bottom), _centre(box))
@@ -140,22 +151,24 @@ def _confirmed(reference, image, group, original):
             continue
         # Consume all rows even after a veto so malformed output still fails.
         in_union += 1
-        if in_union > 1 or local.landmarks is None:
+        if in_union > 1 or _publish_geometry(local.box, local.landmarks)[1] is None:
             continue
+        # Translate exact coordinates only after checking crop-local eligibility.
         points = tuple((u+x, v+y) for u, v in local.landmarks)
-        hit = replace(local, box=box, landmarks=points)
+        box, points = _publish_geometry(box, points)
+        if points is not None:
+            hit = replace(local, box=box, landmarks=points)
     if in_union != 1 or hit is None or not all(_covers(hit.box, point) for point in centres):
         return None
     if not all(_consistent(hit, face) for face in group.values()):
         return None
-    anchors = [key for key, face in group.items() if original[key].vectors
+    anchors = [key for key, face in group.items() if face.vectors
                and 25*_distances(hit, face)[-1] <= min(_short_side(hit), _short_side(face))**2]
     if not anchors:
         return None
-    box, points = _publish_geometry(hit.box, hit.landmarks)
-    if points is None or reference._crop(image, box, points, hit.score) is None:
+    if reference._crop(image, hit.box, hit.landmarks, hit.score) is None:
         return None
-    return max(anchors, key=lambda key: original[key].score)
+    return max(anchors, key=lambda key: group[key].score)
 
 
 def inspect_frame(
@@ -165,8 +178,37 @@ def inspect_frame(
 
     Supply a trusted, already prepared Reference. Keep pixels stable until
     return. A smaller global pass (e.g. 640) joins the original association
-    before keys are assigned. Invalid inputs, cancellation and faults raise.
+    before keys are assigned. Invalid inputs and malformed results raise
+    ValueError, cancellation raises concurrent.futures.CancelledError,
+    allocation failures raise MemoryError and other faults raise RuntimeError.
     """
+    result = _attempt(reference, width, height, pixels, small_edge)
+    del reference, width, height, pixels, small_edge
+    if isinstance(result, FrameReview):
+        return result
+    raise result
+
+
+def _attempt(
+    reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
+) -> FrameReview | type[Exception]:
+    """Consume processing frames before the public wrapper raises a fresh signal."""
+    try:
+        return _inspect(reference, width, height, pixels, small_edge)
+    except (Exception, AsyncCancelledError) as error:
+        _release_tracebacks(error)
+        if isinstance(error, (CancelledError, AsyncCancelledError)):
+            return CancelledError
+        if isinstance(error, MemoryError):
+            return MemoryError
+        if isinstance(error, ValueError):
+            return ValueError
+        return RuntimeError
+
+
+def _inspect(
+    reference: Reference, width: int, height: int, pixels: memoryview, small_edge: int | None,
+) -> FrameReview:
     if small_edge is not None and (
         type(small_edge) is not int or not 0 < small_edge < reference.settings.long_edge
     ):
@@ -189,10 +231,10 @@ def inspect_frame(
     dimensions = {reference.space.id: reference.space.dimension}
     original = _observations(rows, (), width, height, dimensions, reference.check)
     suppressed = {}
-    for indices in _isolated_groups(faces, sources, reference.check):
-        group = {str(i): faces[i] for i in indices}
-        if any(original[key].vectors for key in group):
-            best = _confirmed(reference, image, group, original)
+    for indices in _isolated_groups(faces, original, sources, reference.check):
+        group = {str(i): original[str(i)] for i in indices}
+        if any(face.vectors for face in group.values()):
+            best = _confirmed(reference, image, group, small_edge)
             if best is not None:
                 suppressed.update((key, best) for key in group if key != best)
     visible = {key: face for key, face in original.items() if key not in suppressed}
