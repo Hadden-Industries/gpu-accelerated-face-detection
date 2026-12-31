@@ -87,6 +87,70 @@ def membership(result):
     return {group.person: group.members for group in result.groups}
 
 
+@pytest.mark.parametrize("operation, source", [
+    ("rank", "query"), ("rank", "rows"), ("rank", "vectors"),
+    ("propose", "rows"), ("propose", "vectors"), ("propose", "prototypes"),
+])
+@pytest.mark.parametrize("step", ["length", "iterator", "advance", "lookup", "end"])
+def test_gallery_stops_before_next_disconnected_read(operation, source, step):
+    """Observe every external step, including nested readers and exhaustion."""
+    events = []
+    target = (source, step)
+
+    def read(name, action):
+        events.append((name, action))
+        if target in events[:-1] or (fault and events[-1] == target):
+            raise FileNotFoundError
+
+    class Reader(dict):
+        def __init__(self, name, data):
+            super().__init__(data)
+            self.name = name
+
+        def __len__(self):
+            read(self.name, "length")
+            return super().__len__()
+
+        def __iter__(self):
+            read(self.name, "iterator")
+            self.keys_iter = super().__iter__()
+            return self
+
+        def __next__(self):
+            key = next(self.keys_iter, None)
+            read(self.name, "advance" if key else "end")
+            if key is None:
+                raise StopIteration
+            return key
+
+        def __getitem__(self, key):
+            read(self.name, "lookup")
+            return super().__getitem__(key)
+
+    row = face("A")
+    rows = Reader("rows", {"a": replace(row, vectors=Reader("vectors", row.vectors))})
+    if operation == "rank":
+        sample = gallery.RankRequest(
+            token="t", profile="f", revision="r", policy="p", rows=rows, limit=1,
+            query=gallery.Query(observation="q", photo="B", vectors=Reader("query", row.vectors)),
+        )
+    else:
+        prototypes = {"P": ("a",)}
+        sample = request(rows, constraints=known(prototypes), prototypes=Reader("prototypes", prototypes))
+    run = getattr(session(cancelled=lambda: target in events), operation)
+    fault = True
+    assert run(sample).status == "failed"
+    assert events[-1] == target
+    events.clear()
+    fault = False
+    assert run(sample).status == "cancelled"
+    assert events[-1] == target
+    events.clear()
+    target = None
+    assert run(sample).status == "ok"
+    assert len(set(events)) == len(events)
+
+
 @pytest.mark.parametrize("tier", ["clear", "weak"])
 @pytest.mark.parametrize("mode", ["incremental", "reconcile"])
 def test_winner_support_runner_below_cutoff_and_correction(tier, mode):

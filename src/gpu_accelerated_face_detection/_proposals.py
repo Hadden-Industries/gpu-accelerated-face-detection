@@ -3,14 +3,13 @@
 import math
 from asyncio import CancelledError as AsyncCancelledError
 from collections import Counter
-from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from ._constraints import Contradiction, decisions
 from ._linkage import discover, event
 from ._ranking import _decode, _dot, _ineligible, _probe, _rows
-from ._session import _failure, _gallery_bindings, _release_tracebacks
+from ._session import _MappingReader, _failure, _gallery_bindings, _release_tracebacks
 from .gallery import Evidence, Group, Proposal, ProposalCoverage, ProposeFailure, ProposeRequest
 
 
@@ -145,16 +144,13 @@ def _snapshot(request, dimensions, weights, check):
             cores[left].repeat_candidates.add(people[right])
 
     known = {person: cores[root] for root, person in people.items()}
-    if not isinstance(request.prototypes, Mapping):
-        raise ValueError
-    expected = len(request.prototypes)
+    reader = _MappingReader(request.prototypes, check)
     seen = set()
-    for person in request.prototypes:
-        check()
+    for person in reader:
         if type(person) is not str or person not in known or person in seen:
             raise ValueError
         seen.add(person)
-        keys = request.prototypes[person]
+        keys = reader[person]
         if type(keys) is not tuple or not keys:
             raise ValueError
         unique = set()
@@ -166,7 +162,7 @@ def _snapshot(request, dimensions, weights, check):
             unique.add(key)
         target = known[person]
         target.exemplars = _representatives(keys, rows, check, confirmed=True)
-    if len(seen) != expected:
+    if len(seen) != reader.expected:
         raise ValueError
     return rows, vectors, review, known, [c for c in cores.values() if c.person is None]
 

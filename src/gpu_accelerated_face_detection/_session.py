@@ -29,17 +29,62 @@ type _Rows = tuple[tuple[str, Observation], ...]
 type _Compute = Callable[[int, int, memoryview], tuple[_Rows, tuple[Pair, ...]]]
 
 
-def _snapshot[T](source: Mapping[str, T], allowed: dict) -> dict[str, T]:
+class _MappingReader[T]:
+    """Poll on entry and after successful reads, before another reader can run.
+
+    Keep key validation with each consumer and let a failing read propagate
+    without a later probe obscuring its error.
+    """
+
+    def __init__(self, source: Mapping[str, T], check: Callable[[], None] | None):
+        if not isinstance(source, Mapping):
+            raise ValueError
+        self.source = source
+        self.check = check
+        if check is not None:
+            check()
+        self.expected = len(source)
+        if check is not None:
+            check()
+        self.keys = iter(source)
+        if check is not None:
+            check()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> str:
+        try:
+            key = next(self.keys)
+        except StopIteration:
+            pass
+        else:
+            if self.check is not None:
+                self.check()
+            return key
+        # Leave the iterator's exception handler before calling the probe.
+        if self.check is not None:
+            self.check()
+        raise StopIteration
+
+    def __getitem__(self, key: str) -> T:
+        value = self.source[key]
+        if self.check is not None:
+            self.check()
+        return value
+
+
+def _snapshot[T](
+    source: Mapping[str, T], allowed: dict, check: Callable[[], None] | None = None,
+) -> dict[str, T]:
     """Detach declared keys, rejecting repeated or incomplete iteration."""
-    if not isinstance(source, Mapping):
-        raise ValueError
-    expected = len(source)
+    reader = _MappingReader(source, check)
     values = {}
-    for key in source:
+    for key in reader:
         if type(key) is not str or key not in allowed or key in values:
             raise ValueError
-        values[key] = source[key]
-    if len(values) != expected:
+        values[key] = reader[key]
+    if len(values) != reader.expected:
         raise ValueError
     return values
 
@@ -119,17 +164,14 @@ def _stored(
     if (
         type(request.spaces) is not tuple or len(request.spaces) != 1
         or not _identifier(request.spaces[0]) or request.spaces[0] not in dimensions
-        or not isinstance(request.geometry, Mapping)
     ):
         raise ValueError
-    check()  # Even length can invoke a lazy geometry reader.
-    expected = len(request.geometry)
+    reader = _MappingReader(request.geometry, check)
     result = {}
-    for key in request.geometry:
-        check()
+    for key in reader:
         if not _identifier(key) or key in result:
             raise ValueError
-        face = request.geometry[key]
+        face = reader[key]
         if (
             type(face) is not Geometry
             or not all(map(_identifier, (face.revision, face.detector, face.preprocessing)))
@@ -138,7 +180,7 @@ def _stored(
             raise ValueError
         _validate_geometry(face, face.width, face.height)
         result[key] = face
-    if len(result) != expected:
+    if len(result) != reader.expected:
         raise ValueError
     return result
 
@@ -202,9 +244,11 @@ def _valid_tier(value: object) -> bool:
     return type(value) is str and value in get_args(QualityTier)
 
 
-def _vectors(source: Mapping[str, bytes], dimensions: dict[str, int]) -> dict[str, bytes]:
+def _vectors(
+    source: Mapping[str, bytes], dimensions: dict[str, int], check: Callable[[], None] | None = None,
+) -> dict[str, bytes]:
     """Snapshot unique branch bindings without copying immutable payloads."""
-    vectors = _snapshot(source, dimensions)
+    vectors = _snapshot(source, dimensions, check)
     if any(not _unit_vector(value, dimensions[key]) for key, value in vectors.items()):
         raise ValueError
     return vectors

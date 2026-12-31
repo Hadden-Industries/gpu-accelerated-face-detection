@@ -4,13 +4,13 @@ import heapq
 import math
 import struct
 from asyncio import CancelledError as AsyncCancelledError
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from types import MappingProxyType
 
 from ._constraints import Contradiction, exclusions
 from ._profile import _identifier
 from ._session import (
-    _failure, _gallery_bindings, _poll, _release_tracebacks, _resource_kind,
+    _MappingReader, _failure, _gallery_bindings, _poll, _release_tracebacks, _resource_kind,
     _valid_tier, _validate_pairs, _vectors,
 )
 from .analysis import Description
@@ -28,7 +28,7 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
         or type(request.offset) is not int or request.offset < 0
     ):
         raise ValueError
-    vectors = _vectors(query.vectors, dimensions)
+    vectors = _vectors(query.vectors, dimensions, check)
     photos = {query.observation: query.photo}
     rows = _rows(request, dimensions, check, photos)
     if query.observation in rows:
@@ -43,24 +43,21 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
 
 def _rows(request, dimensions, check, photos):
     """Detach gallery rows and validate hints against the combined photo scope."""
-    if not isinstance(request.rows, Mapping):
-        raise ValueError
-    expected = len(request.rows)
+    reader = _MappingReader(request.rows, check)
     rows = {}
-    for key in request.rows:
-        check()
+    for key in reader:
         if not _identifier(key) or key in rows:
             raise ValueError
-        row = request.rows[key]
+        row = reader[key]
         if (
             type(row) is not GalleryRow or not _identifier(row.photo) or not _valid_tier(row.tier)
             or (row.burst is not None and not _identifier(row.burst))
         ):
             raise ValueError
-        payloads = _vectors(row.vectors, dimensions)
+        payloads = _vectors(row.vectors, dimensions, check)
         rows[key] = GalleryRow(photo=row.photo, tier=row.tier, vectors=payloads, burst=row.burst)
         photos[key] = row.photo
-    if len(rows) != expected:
+    if len(rows) != reader.expected:
         raise ValueError
     _validate_pairs(request.pairs, photos, check)
     for pair in request.pairs:

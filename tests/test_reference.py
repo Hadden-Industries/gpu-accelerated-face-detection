@@ -2844,6 +2844,44 @@ def test_reembed_cancelled_before_stored_reader(disconnected):
     assert active.reembed(request).status == "ok"
 
 
+@pytest.mark.parametrize("stop", ["length", "iterator", "advance", "lookup"])
+def test_reembed_stops_before_disconnected_geometry_step(stop):
+    reads = []
+
+    def read(step):
+        if stop in reads:
+            raise FileNotFoundError
+        reads.append(step)
+
+    class Records(dict):
+        def __len__(self):
+            read("length")
+            return super().__len__()
+
+        def __iter__(self):
+            read("iterator")
+            self.keys_iter = super().__iter__()
+            return self
+
+        def __next__(self):
+            read("advance")
+            return next(self.keys_iter)
+
+        def __getitem__(self, key):
+            read("lookup")
+            return super().__getitem__(key)
+
+    request = reembed_request()
+    stored = replace(request, geometry=Records(request.geometry))
+    encoder = Encoder(*([[1, 0]] * 4))
+    active = session(Detector(), encoder, check=lambda: stop in reads)
+    result = active.reembed(stored)
+    assert (result.stage, result.status) == ("binding", "cancelled")
+    assert reads[-1] == stop and not encoder.aligned
+    reads.clear()
+    assert active.reembed(request).status == "ok"
+
+
 def test_reembed_cancellation_during_validation():
     """A cancellation probe must interrupt even a large geometry submission."""
     from concurrent.futures import CancelledError
