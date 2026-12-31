@@ -621,6 +621,75 @@ def test_growing_full_mean_bounds_direct_work(monkeypatch, events):
     assert 0 < max(forward, calls) <= 5 * len(rows)**2
 
 
+@pytest.mark.parametrize("size, repeated, bridge", [(32, False, False), (64, True, True)])
+def test_interleaved_extensions(monkeypatch, size, repeated, bridge):
+    from gpu_accelerated_face_detection import _linkage, _proposals
+
+    # Each sign's mean decreases after every join, so the two signs
+    # alternate. Tiny coordinates distinguish shapes without changing dots.
+    c = 1 - 2**-18
+    rows, links, expected = {}, [], {}
+    for sign, first, second in ((1, "a", "c"), (-1, "b", "d")):
+        rows[first], rows[second] = face(first, sign), face(second, sign)
+        members = [first, second]
+        evidence = [(first, second, 1.)]
+        events = set()
+        for i in range(size):
+            root = f"{first}g{i:03}0"
+            # Every prior event contributes c², including the repeated
+            # event. Dropping it from the growing side only raises the mean.
+            terms = [c, c] + [c*c] * len(events)
+            evidence.append((first, root, math.fsum(terms) / len(terms)))
+            for j in range(2 if repeated else 8):
+                key = f"{first}g{i:03}{j}"
+                burst = first + "S" if repeated and not j else key
+                events.add(burst)
+                members.append(key)
+                rows[key] = replace(face(key), burst=burst,
+                                    vectors={"x": struct.pack("<ff", sign * c, (i + 1) * 2**-80)})
+                if j:
+                    links.append(owner_pair(root, key))
+        expected[tuple(sorted(members))] = evidence
+    if bridge:
+        # Both sets of anchors receive nominations from the owner pair,
+        # but its opposing vectors give zero linkage to either sign.
+        rows.update(z1=face("z1"), z2=face("z2", -1))
+        links.append(owner_pair("z1", "z2"))
+        expected["z1", "z2"] = []
+
+    # A retired endpoint can leak without changing the published result.
+    begin = _linkage._Extensions.begin_join
+
+    def check_survivors(cache, left, right, bursts):
+        unaffected = {key for key in cache.pending if {left, right}.isdisjoint(key)}
+        begin(cache, left, right, bursts)
+        assert cache.pending.keys() == unaffected
+
+    monkeypatch.setattr(_linkage._Extensions, "begin_join", check_survivors)
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
+    provider = session()
+    result = provider.propose(sample)
+    assert partition(result) == set(expected)
+    assert not result.unassigned and not result.review
+    for group in result.groups:
+        assert [(s.first, s.second, s.score) for s in group.scores] == expected[group.members]
+    forward = calls
+    calls = 0
+    reverse = replace(sample, rows=dict(reversed(rows.items())),
+                      constraints=gallery.Constraints(links=tuple(reversed(links))))
+    assert provider.propose(reverse) == result
+    assert 0 < max(forward, calls) <= 2 * len(rows)**2
+
+
 @pytest.mark.parametrize("size, perturb", [(40, 0.), (5, 2**-24)])
 def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
     from gpu_accelerated_face_detection import _proposals

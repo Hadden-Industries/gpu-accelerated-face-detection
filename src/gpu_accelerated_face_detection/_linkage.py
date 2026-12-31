@@ -4,6 +4,7 @@ import heapq
 import math
 from collections import Counter, OrderedDict
 from fractions import Fraction
+from itertools import chain
 
 from ._ranking import _dot
 from .gallery import Evidence
@@ -218,10 +219,10 @@ class _BatchTokens:
             self.batches[identity] = shape, self.shapes.setdefault(shape, object())
         return self.batches[identity][1]
 
-    def retain(self, bursts):
-        """Keep only the current join's inputs before interning its outputs."""
+    def retain(self, events_by_core):
+        """Preserve token identity for live batches and pending reductions."""
         batches, shapes = {}, {}
-        for events in bursts.values():
+        for events in events_by_core:
             for batch in events.values():
                 self.check()
                 identity = batch[0], len(batch)
@@ -238,8 +239,8 @@ class _Extensions:
     """Extend evaluated reductions only when they contend again after a join.
 
     An unordered key denotes the full sum. An ordered key drops shared
-    events from the first endpoint only. Keep at most one join's input
-    batches, shared by every affected edge, and a bounded set of exact
+    events from the first endpoint only. Keep each growing core's latest
+    input batches, shared by every affected edge, and a bounded set of exact
     dot sums for growing burst pairs. A miss rescans just that pair.
     """
 
@@ -253,9 +254,18 @@ class _Extensions:
         self.pending = {}
 
     def begin_join(self, left, right, bursts):
-        """Discard unconsumed extensions before either endpoint changes."""
-        self.pending.clear()
-        self.batches.retain(bursts)
+        """Invalidate only reductions whose endpoints are about to change."""
+        predecessors = {}
+        for key in tuple(self.pending):
+            self.check()
+            if left in key or right in key:
+                del self.pending[key]
+            else:
+                _, _, old, added, growing, _ = self.pending[key]
+                # Either ordering partitions the same live core. Scan its
+                # two input maps once, so all predecessors together cost O(N).
+                predecessors[growing] = old, added
+        self.batches.retain(chain(bursts.values(), chain.from_iterable(predecessors.values())))
         self.sizes = {left: len(left.clear), right: len(right.clear)}
 
     def offer(self, merged, other, old, added, bursts, totals, disjoint):
