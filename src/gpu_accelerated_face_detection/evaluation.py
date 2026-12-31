@@ -37,7 +37,9 @@ class Scope:
     Gallery entries are canonical photo IDs with identity truth. Known probes have
     an enrolled identity and a positive outside the probe event and family. Mark
     enrolled identities without such positives unscorable. Unknowns have neither.
+    Enrollment examples of one person are confirmed members even if processing fails.
     Separations are direct, unordered pairs of distinct labelled people by face ID.
+    They apply across confirmed members, without chaining negative decisions.
     They restrict search and grouping even outside the eligible placement set.
     Eligible placement targets must be disjoint from enrollment anchors.
     """
@@ -53,7 +55,7 @@ class Scope:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Hit:
-    """Score for one original. A supplied face must be indexed on that original."""
+    """Score for one indexed observation or a compact maximum for its original."""
 
     photo: str
     score: float
@@ -65,10 +67,10 @@ class Query:
     """None means failure, including a missed query. Supply one outcome per probe.
 
     Include the maximum over eligible indexed observations per original, even below
-    cutoff. Additional hits are allowed. On partially restricted photos identify
-    every hit and retain the maximum for surviving indexed observations. Fully excluded
-    originals still supply a row for scope validation. If a required score is
-    unavailable, report indexing or query failure instead of silently omitting it.
+    cutoff. Name the winner (ties by face ID) or supply individual scores when
+    indexed identities differ or the original is partially restricted. Otherwise
+    a single compact maximum suffices. Excluded originals may be omitted. All
+    submitted scores must agree, even for excluded observations.
     """
 
     face: str
@@ -125,22 +127,24 @@ class Coverage:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Page:
-    """One scored cross-event attempt, retaining empty pages and failures.
+    """One attempt. Unscorable probes retain their outcome without a scored page.
 
-    An available query is informative only with an eligible indexed competitor,
-    even if its score falls below the suggestion cutoff.
+    A completed query may still be unavailable through enrollment failure.
+    Competition is assessed before the suggestion cutoff.
     """
 
     face: str
     person: str
     event: str
     kind: str
+    completed: bool
     available: bool
     informative: bool
     relevant: int
     suggestions: tuple[str, ...]
     correct: int
     first_correct: int | None
+    supported: int
 
     @property
     def wrong(self) -> int:
@@ -150,16 +154,33 @@ class Page:
     def score(self) -> Fraction | None:
         return rate(self.correct, min(10, self.relevant))
 
+    @property
+    def supported_score(self) -> Fraction | None:
+        """Credit only originals whose winning depiction matches the query person."""
+        return rate(self.supported, min(10, self.relevant))
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Search:
     """Macro recall and raw pages. Unknowns with no competition cannot show rejection."""
 
-    pages: tuple[Page, ...]
-    unscorable: int
+    attempts: tuple[Page, ...]
     enrollment: Coverage
     gallery: Coverage
     gallery_faces: Coverage
+
+    @property
+    def pages(self) -> tuple[Page, ...]:
+        return tuple(p for p in self.attempts if p.kind != "unscorable")
+
+    @property
+    def unscorable(self) -> int:
+        return len(self.attempts) - len(self.pages)
+
+    @property
+    def all_attempts(self) -> Coverage:
+        """Query completion across all probes, independently of enrollment."""
+        return Coverage(sum(p.completed for p in self.attempts), len(self.attempts))
 
     def _coverage(self, kind: str | None) -> Coverage:
         selected = [p for p in self.pages if kind is None or p.kind == kind]
@@ -167,6 +188,7 @@ class Search:
 
     @property
     def overall(self) -> Coverage:
+        """Availability across scorable known and unknown probes."""
         return self._coverage(None)
 
     @property
@@ -185,10 +207,17 @@ class Search:
 
     @property
     def macro(self) -> Fraction | None:
+        return self._macro("score")
+
+    @property
+    def supported_macro(self) -> Fraction | None:
+        return self._macro("supported_score")
+
+    def _macro(self, metric: str) -> Fraction | None:
         scores = defaultdict(list)
         for page in self.pages:
             if page.kind == "known":
-                scores[page.person].append(page.score)
+                scores[page.person].append(getattr(page, metric))
         return mean(map(mean, scores.values())) if scores else None
 
     @property
@@ -215,8 +244,26 @@ class Search:
         return sum(p.kind == "unknown" and p.available and not p.suggestions for p in self.pages)
 
 
-def _separations(scope: Scope, truth: dict[str, tuple[Photo, Face]]) -> dict[str, set[str]]:
-    """Validate direct exclusions once in both directions. Negative edges do not chain."""
+@dataclass(slots=True, repr=False)
+class _Decisions:
+    members: dict[str, list[str]]
+    excluded: dict[str, set[str]]
+
+    def blocked(self, face: str) -> set[str]:
+        return {other for member in self.members.get(face, (face,))
+                for key in self.excluded.get(member, ()) for other in self.members.get(key, (key,))}
+
+
+def _decisions(scope: Scope, truth: dict[str, tuple[Photo, Face]]) -> _Decisions:
+    """Only enrollment supplies confirmed links. Preserve direct decisions for counting."""
+    enrollment = unique(scope.enrollment)
+    require(enrollment <= truth.keys())
+    confirmed = defaultdict(list)
+    for key in scope.enrollment:
+        person = truth[key][1].person
+        require(person is not None)
+        confirmed[person].append(key)
+    members = {key: group for group in confirmed.values() for key in group}
     excluded = defaultdict(set)
     for pair in rows(scope.separations, tuple):
         require(len(pair) == 2 and unique(pair) <= truth.keys())
@@ -225,14 +272,14 @@ def _separations(scope: Scope, truth: dict[str, tuple[Photo, Face]]) -> dict[str
         require(len(people) == 2 and None not in people and b not in excluded[a])
         excluded[a].add(b)
         excluded[b].add(a)
-    return excluded
+    return _Decisions(members, excluded)
 
 
-def _probe_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]], separations: dict[str, set[str]]):
+def _probe_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]], decisions: _Decisions):
     """Derive relevance from labels, before considering the available predictions."""
     labelled = {key for key, (_, face) in truth.items() if face.person is not None}
-    enrollment, gallery = unique(scope.enrollment), unique(scope.gallery)
-    require(enrollment <= labelled and gallery <= {truth[key][0].id for key in labelled})
+    enrollment, gallery = decisions.members.keys(), unique(scope.gallery)
+    require(gallery <= {truth[key][0].id for key in labelled})
     people = {truth[key][1].person for key in enrollment}
     probes = unique(tuple(p.face for p in rows(scope.probes, Probe)))
     require(probes <= labelled - enrollment)
@@ -246,7 +293,7 @@ def _probe_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]], separations
         require(excluded <= truth.keys())
         restricted = {truth[key][0].id for key in excluded}
         require(restricted <= gallery)
-        excluded.update(separations.get(probe.face, ()))
+        excluded.update(decisions.blocked(probe.face))
         restricted.update(truth[key][0].id for key in excluded)
         other = {p.id for p in candidates.values() if p.event != photo.event and p.family != photo.family}
         relevant = {key for key in other if any(
@@ -256,13 +303,45 @@ def _probe_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]], separations
         yield probe, excluded, restricted, other, relevant
 
 
+def _winners(hits, indexed, other, restricted, excluded, truth):
+    """Validate before filtering. Reduce each eligible original without favouring truth."""
+    scores = defaultdict(dict)
+    for hit in rows(hits, Hit):
+        require(identifier(hit.photo) in indexed)
+        if hit.face is not None:
+            require(identifier(hit.face) in indexed[hit.photo])
+        values = scores[hit.photo]
+        require(values.setdefault(hit.face, number(hit.score)) == hit.score)
+
+    winners = {}
+    for photo, faces in indexed.items():
+        values = scores[photo]
+        survivors = faces - excluded
+        eligible = photo in other and bool(survivors)
+        if None in values:
+            compact = values.pop(None)
+            if values:
+                highest = max(values.values())
+                require(compact >= highest and (len(values) < len(faces) or compact == highest))
+            if eligible:
+                people = {truth[f][1].person for f in faces}
+                require(photo not in restricted and len(people) == 1)
+                winners[photo] = (compact, people.pop())
+        elif eligible:
+            scored = survivors & values.keys()
+            require(bool(scored))
+            winner = min(scored, key=lambda f: (-values[f], f))
+            winners[photo] = (values[winner], truth[winner][1].person)
+    return winners
+
+
 def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
-            truth: dict[str, tuple[Photo, Face]], separations: dict[str, set[str]]) -> Search:
+            truth: dict[str, tuple[Photo, Face]], decisions: _Decisions) -> Search:
     """Check all submitted scores before excluding observations or truncating pages."""
     enrolled, indexed_faces = unique(run.enrolled), unique(run.indexed_faces)
     gallery = unique(scope.gallery)
     attempts = {key for key, (p, f) in truth.items() if p.id in gallery and f.person is not None}
-    require(enrolled <= unique(scope.enrollment) & observed)
+    require(enrolled <= decisions.members.keys() & observed)
     require(indexed_faces <= attempts & observed)
     indexed = defaultdict(set)
     for key in indexed_faces:
@@ -272,40 +351,25 @@ def _search(scope: Scope, run: Run, cutoff: float, observed: frozenset[str],
     require(unique(tuple(q.face for q in rows(run.queries, Query))) == probes)
     queries = {q.face: q.hits for q in run.queries}
     pages = []
-    for probe, excluded, restricted, other, relevant in _probe_truth(scope, truth, separations):
+    for probe, excluded, restricted, other, relevant in _probe_truth(scope, truth, decisions):
         photo, face = truth[probe.face]
         hits = queries[probe.face]
-        best = {}
-        competition = False
+        winners = {}
         if hits is not None:
             require(probe.face in observed)
-            require({identifier(h.photo) for h in rows(hits, Hit)} == indexed.keys())
-            blocked = {key for key in restricted & indexed.keys() if indexed[key] <= excluded}
-            pending = (restricted & indexed.keys()) - blocked
-            for hit in hits:
-                number(hit.score)
-                if hit.face is not None:
-                    require(identifier(hit.face) in indexed[hit.photo])
-                elif hit.photo not in blocked:
-                    require(hit.photo not in restricted)
-                if hit.photo in blocked or hit.face in excluded:
-                    continue
-                pending.discard(hit.photo)
-                if hit.photo in other:
-                    competition = True
-                    if hit.score >= cutoff:
-                        best[hit.photo] = max(best.get(hit.photo, hit.score), hit.score)
-            require(not pending)
-        if probe.kind == "unscorable":
-            continue
+            winners = _winners(hits, indexed, other, restricted, excluded, truth)
         available = hits is not None and (probe.kind == "unknown" or face.person in active)
         # Match the gallery tie rule after collapsing repeated depictions.
-        page = tuple(nsmallest(10, best, key=lambda key: (-best[key], key))) if available else ()
+        passing = (key for key, (score, _) in winners.items() if score >= cutoff)
+        page = ()
+        if available and probe.kind != "unscorable":
+            page = tuple(nsmallest(10, passing, key=lambda key: (-winners[key][0], key)))
         ranks = [i for i, key in enumerate(page, 1) if key in relevant]
-        pages.append(Page(face.id, face.person, photo.event, probe.kind, available,
-                          available and competition, len(relevant), page, len(ranks),
-                          ranks[0] if ranks else None))
-    return Search(tuple(pages), len(probes) - len(pages), Coverage(len(enrolled), len(scope.enrollment)),
+        supported = sum(winners[key][1] == face.person for key in page)
+        pages.append(Page(face.id, face.person, photo.event, probe.kind, hits is not None, available,
+                          available and bool(winners), len(relevant), page, len(ranks),
+                          ranks[0] if ranks else None, supported))
+    return Search(tuple(pages), Coverage(len(enrolled), len(scope.enrollment)),
                   Coverage(len(indexed), len(gallery)), Coverage(len(indexed_faces), len(attempts)))
 
 
@@ -320,6 +384,7 @@ class Report:
     peak_bytes: int
     by_event: tuple[Support, ...]
     by_person: tuple[Support, ...]
+    cohort: Literal["representative", "challenge"]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -349,7 +414,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search,
             if key is not None:
                 photos[key].add(photo.id)
                 faces[key].append(face.id)
-    for page in search.pages:
+    for page in search.attempts:
         pages[getattr(page, by)].append(page)
     result = []
     for key, originals in photos.items():
@@ -357,7 +422,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search,
         result.append(Support(
             key, len(originals), len(faces[key]),
             sum(f not in detection.primary.matched for f in faces[key]),
-            len(scores), len(pages[key]) - len(scores), sum(not p.available for p in pages[key]),
+            len(scores), sum(p.kind == "unknown" for p in pages[key]), sum(not p.available for p in pages[key]),
             sum(p.wrong for p in pages[key]), mean(scores) if scores else None,
         ))
     return tuple(result)
@@ -383,12 +448,12 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
         decoded = {i.photo for i in run.images if i.detections is not None}
         observed = frozenset(f.id for p in scope.photos if p.id in decoded for f in p.faces)
     truth = labels(scope.photos)
-    separations = _separations(scope, truth)
-    search = _search(scope, run, number(point.suggestion), observed, truth, separations)
-    groups = _groups(scope, run, observed, truth, separations)
+    decisions = _decisions(scope, truth)
+    search = _search(scope, run, number(point.suggestion), observed, truth, decisions)
+    groups = _groups(scope, run, observed, truth, decisions)
     return Report(detection, search, groups, Fraction(100 * run.reviews, len(scope.photos)), run.peak_bytes,
                   _support_rows(scope, detection, search, "event"),
-                  _support_rows(scope, detection, search, "person"))
+                  _support_rows(scope, detection, search, "person"), scope.cohort)
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,8 +469,8 @@ class Actions:
 class Groups:
     """Coverage, abstentions, splits and B-cubed use eligible targets only.
 
-    Abstentions are singletons. Successful enrollment anchors participate in
-    connections, purity, mixed groups and violations. Only pure links earn credit.
+    Abstentions are singletons. All confirmed anchors participate in purity and
+    violations. Only successful anchors can receive new links. Only pure links earn credit.
     """
 
     actions: tuple[Actions, ...]
@@ -428,15 +493,19 @@ class Groups:
 
 
 def _groups(scope: Scope, run: Run, observed: frozenset[str],
-            truth: dict[str, tuple[Photo, Face]], separations: dict[str, set[str]]) -> Groups:
+            truth: dict[str, tuple[Photo, Face]], decisions: _Decisions) -> Groups:
     """Replay the complete connection log. Every unlinked eligible face abstained."""
     from networkx.utils import UnionFind
 
     people = _group_truth(scope, truth)
     eligible = people.keys()
     endpoints = eligible | set(run.enrolled)
-    partitions = UnionFind(endpoints)
-    pure = {key: truth[key][1].person for key in endpoints}
+    members = eligible | decisions.members.keys()
+    partitions = UnionFind(members)
+    pure = {key: truth[key][1].person for key in members}
+    for key, group in decisions.members.items():
+        if key != group[0]:
+            partitions.union(key, group[0])
     linked = set()
     kinds = ("assignment", "weak", "union", "merge")
     totals, errors = Counter(), Counter()
@@ -453,8 +522,8 @@ def _groups(scope: Scope, run: Run, observed: frozenset[str],
         partitions.union(a, b)
         pure[partitions[a]] = pure[a] if same else None
 
-    violations = sum(partitions[a] == partitions[b] for a in endpoints
-                     for b in separations.get(a, ()) if a < b and b in endpoints)
+    violations = sum(partitions[a] == partitions[b] for a, b in scope.separations
+                     if a in members and b in members)
     mixed = sum(pure[g] is None for g in {partitions[key] for key in endpoints})
 
     # The contingency table avoids a scan of all faces per cluster or person.
@@ -499,7 +568,7 @@ class Comparison:
 def _support(run: Run, report: Report) -> tuple[set[str], ...]:
     """Identity of each successful attempt prevents swapping easier cases for failures."""
     return ({image.photo for image in run.images if image.detections is not None},
-            set(run.enrolled), set(run.indexed_faces), {p.face for p in report.search.pages if p.available})
+            set(run.enrolled), set(run.indexed_faces), {p.face for p in report.search.attempts if p.completed})
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -524,7 +593,8 @@ class Frozen:
         """Derive the budget and profile binding solely from the two calibration runs."""
         heldout = self.heldout
         require(type(calibration) is Scope and type(heldout) is Scope)
-        require(type(heldout.cohort) is str and heldout.cohort == calibration.cohort)
+        require(type(heldout.cohort) is str and heldout.cohort in ("representative", "challenge"))
+        require(calibration.cohort == "representative" or heldout.cohort == calibration.cohort)
         base = _score(calibration, reference_run, self.reference_point, combined=True)
         trial = _score(calibration, candidate_run, self.candidate_point, combined=True)
         require(reference_run.profile != candidate_run.profile)
@@ -536,7 +606,7 @@ class Frozen:
                 getattr(p, attr) for p in calibration.photos
             ))
         # Validate even unscorable and excluded cases before seeing any test predictions.
-        for _ in _probe_truth(heldout, truth, _separations(heldout, truth)):
+        for _ in _probe_truth(heldout, truth, _decisions(heldout, truth)):
             pass
         _group_truth(heldout, truth)
         budget = base.detection.primary.fp_per_photo
@@ -559,6 +629,7 @@ class Frozen:
         a, b = base.search, trial.search
         retrieval_gain = (
             supported and a.macro is not None and b.macro > a.macro
+            and b.supported_macro > a.supported_macro
             and a.informative_unknown.rate == b.informative_unknown.rate == 1
             and b.unknown_rate <= a.unknown_rate
         )
@@ -572,6 +643,8 @@ def freeze(calibration: Scope, heldout: Scope, reference_run: Run, reference_poi
            candidate_run: Run, candidate_point: Point) -> Frozen:
     """Bind calibration-only operating points and measured FP budget before testing.
 
+    Representative calibration can also score a disjoint challenge cohort. Each
+    comparison reports one held-out cohort separately.
     The reviewer supplies the independently selected cutoffs, profile IDs and faithful
     outcomes. Arrays cannot prove their provenance or that the test is untouched.
     """
