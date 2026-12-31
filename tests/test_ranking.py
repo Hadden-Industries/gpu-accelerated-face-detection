@@ -410,8 +410,12 @@ def test_self_row_checks_only_shared_payloads_and_never_completes_query(extra):
         assert [hit.photo for hit in result.hits] == ["B", "C", "D"]
 
 
-def test_complete_gallery_reads_each_caller_value_once():
+@pytest.mark.parametrize("alias", ["none", "self", "others", "both"])
+def test_complete_gallery_reads_each_caller_value_once(alias):
     class Once(dict):
+        def __eq__(self, other):
+            raise AssertionError("caller mappings must not be compared")
+
         def __getitem__(self, key):
             if key in self.reads:
                 raise AssertionError
@@ -424,10 +428,50 @@ def test_complete_gallery_reads_each_caller_value_once():
 
     query = replace(request().query, vectors=Once(x=vector(1)))
     vectors = Once(x=vector(.5))
-    rows = Once(b=replace(row("B", .5), vectors=vectors), q=row("A", 1))
-    result = session().rank(request(query=query, rows=rows))
-    assert [(hit.photo, hit.score) for hit in result.hits] == [("B", .5)]
-    assert rows.reads == {"b", "q"} and vectors.reads == query.vectors.reads == {"x"}
+    own = query.vectors if alias in ("self", "both") else Once(x=vector(1))
+    other = vectors if alias in ("others", "both") else Once(x=vector(.5))
+    rows = Once(b=replace(row("B", .5), vectors=vectors), q=replace(row("A", 1), vectors=own),
+                c=replace(row("C", .5), vectors=other))
+    active = session()
+    sample = request(query=query, rows=rows)
+    for revision, score in (("r1", .5), ("r2", .75)):
+        vectors["x"] = vector(score)
+        result = active.rank(replace(sample, revision=revision))
+        assert result.status == "ok"
+        assert [(hit.photo, hit.score) for hit in result.hits] == [
+            ("B", score), ("C", score if other is vectors else .5),
+        ]
+        assert rows.reads == {"b", "q", "c"}
+        assert vectors.reads == other.reads == query.vectors.reads == own.reads == {"x"}
+        for source in (rows, vectors, other, query.vectors, own):
+            source.reads.clear()
+
+
+@pytest.mark.parametrize("change", [{"photo": "B"}, {"tier": "bad"}, {"vectors": {"x": vector(.5)}}])
+def test_self_row_requires_independent_validation(change):
+    query = request().query
+    own = replace(row("A", 1), vectors=query.vectors)
+    sample = request(query=query, rows={"q": replace(own, **change)})
+    assert session().rank(sample).status == "invalid-input"
+
+
+def test_transient_vector_readers_keep_distinct_scores_and_are_released():
+    readers = []
+
+    class Vectors(dict):
+        pass
+
+    class Rows(dict):
+        def __getitem__(self, key):
+            vectors = Vectors(x=vector(super().__getitem__(key)))
+            readers.append(weakref.ref(vectors))
+            return replace(row(key, 1), vectors=vectors)
+
+    active = session()
+    result = active.rank(request(rows=Rows(B=.25, C=.75, D=.5)))
+    assert [(hit.photo, hit.score) for hit in result.hits] == [("C", .75), ("D", .5), ("B", .25)]
+    gc.collect()
+    assert len(readers) == 3 and all(ref() is None for ref in readers)
 
 
 @pytest.mark.parametrize("target", ["rows", "query", "excluded-row"])

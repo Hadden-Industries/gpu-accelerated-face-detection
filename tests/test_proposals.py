@@ -71,6 +71,23 @@ def face(key, score=1., tier="clear"):
     )
 
 
+def test_proposal_reads_shared_vectors_once_for_distinct_faces():
+    class Once(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            self.reads += 1
+            if self.reads > 1:
+                raise AssertionError("duplicate branch read")
+            return super().__getitem__(key)
+
+    vectors = Once(face("A").vectors)
+    rows = {key: replace(face(key), vectors=vectors) for key in ("A", "B")}
+    result = session().propose(request(rows))
+    assert result.status == "ok" and vectors.reads == 1
+    assert [group.members for group in result.groups] == [("A", "B")]
+
+
 def owner_pair(first, second):
     """Build an unordered owner fact for synthetic observation IDs."""
     return ObservationPair(first=first, second=second)

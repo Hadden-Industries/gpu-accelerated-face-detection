@@ -28,9 +28,10 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
         or type(request.offset) is not int or request.offset < 0
     ):
         raise ValueError
-    vectors = _vectors(query.vectors, dimensions, check)
+    source = query.vectors
+    vectors = _vectors(source, dimensions, check)
     photos = {query.observation: query.photo}
-    rows = _rows(request, dimensions, check, photos)
+    rows = _rows(request, dimensions, check, photos, query_snapshot=(source, vectors))
     if query.observation in rows:
         row = rows[query.observation]
         # Each side can supply a different subset. Only the query drives scoring.
@@ -41,8 +42,13 @@ def _gallery(request: RankRequest, dimensions: dict[str, int], check: Callable[[
     return vectors, rows, exclusions(request.constraints, photos, query.observation, check)
 
 
-def _rows(request, dimensions, check, photos):
-    """Detach gallery rows and validate hints against the combined photo scope."""
+def _rows(request, dimensions, check, photos, *, query_snapshot=None):
+    """Snapshot each vector reader once, validating every row and pair independently."""
+    # Keep readers alive through admission so transient mappings cannot reuse an
+    # earlier id. Caller mappings need not support hashing or equality.
+    snapshots = {}
+    if query_snapshot is not None:
+        snapshots[id(query_snapshot[0])] = query_snapshot
     reader = _MappingReader(request.rows, check)
     rows = {}
     for key in reader:
@@ -54,7 +60,11 @@ def _rows(request, dimensions, check, photos):
             or (row.burst is not None and not _identifier(row.burst))
         ):
             raise ValueError
-        payloads = _vectors(row.vectors, dimensions, check)
+        source = row.vectors
+        identity = id(source)
+        if identity not in snapshots:
+            snapshots[identity] = (source, _vectors(source, dimensions, check))
+        payloads = snapshots[identity][1]
         rows[key] = GalleryRow(photo=row.photo, tier=row.tier, vectors=payloads, burst=row.burst)
         photos[key] = row.photo
     if len(rows) != reader.expected:
