@@ -4,11 +4,11 @@ import errno
 import hashlib
 import math
 import struct
+import sys
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import replace
-from inspect import CO_ASYNC_GENERATOR, CO_COROUTINE, CO_GENERATOR
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, get_args
 
@@ -108,15 +108,8 @@ def _validate_geometry(face: Observation | Geometry, width: int, height: int) ->
 
 def _poll(probe: Callable[[], bool | None]) -> None:
     """Keep caller failures separate from malformed input and missing providers."""
-    try:
-        if probe():
-            raise CancelledError
-    except CancelledError:
-        raise
-    except Exception as error:
-        if _resource_kind(error) is not None:
-            raise
-        raise RuntimeError from None
+    if _invoke(probe, probe=True):
+        raise CancelledError
 
 
 def _stored(
@@ -273,6 +266,8 @@ class _WorkerResourceLimit(Exception):
 
 def _resource_kind(error: BaseException) -> Literal["memory", "unspecified"] | None:
     """Classify allocation and system limits independently of the failing process."""
+    if isinstance(error, _ParentResourceLimit):
+        return "unspecified"
     if isinstance(error, MemoryError):
         return "memory"
     if isinstance(error, OSError):
@@ -308,30 +303,26 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
     return None
 
 
-def _release_tracebacks(error: BaseException, request=None, pixels: memoryview | None = None) -> None:
-    """Detach this call's frames when consuming an exception a supplier may reuse.
+class _ParentResourceLimit(Exception):
+    """The supplier hit a non-memory resource limit in this process."""
 
-    The first traceback frame is the active handler's frame. Descendants
-    retain it via f_back, even through a suppressed context. Preserve older
-    traceback tails and avoid dispatching to supplier exception overrides.
+
+class _Boundary(Exception):
+    """Private exception context for callbacks invoked during a caller handler."""
+
+
+def _release_tracebacks(error: BaseException, marker: _Boundary | None = None) -> None:
+    """Drop synchronous prefixes rooted at this handler, preserving previous uses.
+
+    A detached task's own frames are its supplier's history. Neither package
+    membership nor references to the same objects establish call ownership.
     """
     traceback = BaseException.__traceback__
+    context = BaseException.__context__
     head = traceback.__get__(error)
     if head is None:
         return
-    frames = {head.tb_frame}
-    # Only the declared borrow sites count. A probe and its own locals can
-    # legitimately be shared with a previous use of the same exception.
-    inputs = set()
-    if type(request) is RankRequest or type(request) is ProposeRequest:
-        inputs.add(id(getattr(request, "rows", None)))
-    if type(request) is ProposeRequest:
-        inputs.add(id(getattr(request, "prototypes", None)))
-    if type(request) is ReembedRequest:
-        inputs.add(id(getattr(request, "geometry", None)))
-    if pixels is not None:
-        inputs.add(id(pixels))
-    inputs.discard(id(None))
+    root = head.tb_frame
     pending = [error]
     seen = set()
     while pending:
@@ -339,36 +330,18 @@ def _release_tracebacks(error: BaseException, request=None, pixels: memoryview |
         if id(current) in seen:
             continue
         seen.add(id(current))
-        tail = traceback.__get__(current)
-        node = tail
+        node = traceback.__get__(current)
         while node is not None:
             frame = node.tb_frame
-            ancestor = frame
-            while ancestor is not None and ancestor not in frames:
-                ancestor = ancestor.f_back
-            owned = ancestor is not None
-            if owned and frame.f_code is _snapshot.__code__:
-                # The first argument is the actual mapping, including a
-                # nested row's vectors. Never fetch it from the caller again.
-                source = frame.f_locals.get(frame.f_code.co_varnames[0])
-                if source is not None:
-                    inputs.add(id(source))
-            if not owned and frame.f_code.co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR):
-                # Unwound resumable frames can lose f_back. A native rethrow
-                # can also append unrelated history at a call instruction.
-                # Require a package frame or a direct reference to a loan.
-                module = frame.f_globals.get("__name__")
-                owned = (type(module) is str and module.startswith(__name__.rpartition(".")[0] + ".")) or any(
-                    id(value) in inputs for value in frame.f_locals.values()
-                )
-            if owned:
-                frames.add(frame)
-                # A detached wrapper can precede the actual borrower. Keep
-                # the original suffix after the last demonstrated owner.
-                tail = node.tb_next
+            while frame is not None and frame is not root:
+                frame = frame.f_back
+            if frame is None:
+                break
             node = node.tb_next
-        traceback.__set__(current, tail)
-        for link in (BaseException.__cause__, BaseException.__context__):
+        traceback.__set__(current, node)
+        if marker is not None and context.__get__(current) is marker:
+            context.__set__(current, None)
+        for link in (BaseException.__cause__, context):
             related = link.__get__(current)
             if related is not None:
                 pending.append(related)
@@ -376,12 +349,49 @@ def _release_tracebacks(error: BaseException, request=None, pixels: memoryview |
             pending.extend(BaseExceptionGroup.exceptions.__get__(current))
 
 
+def _invoke(callback, *args, probe=False):
+    """Keep supplier exceptions out of resumable computation and caller handlers."""
+    if sys.exception() is None:
+        return _call_supplier(callback, args, probe, None)
+    # Python otherwise attaches the caller's active exception (including its
+    # entire stack) to an error held indefinitely by a session callback.
+    try:
+        raise _Boundary
+    except _Boundary as marker:
+        marker.__traceback__ = marker.__context__ = None
+        return _call_supplier(callback, args, probe, marker)
+
+
+def _call_supplier(callback, args, probe, marker):
+    """Translate while the exact supplier invocation is still on the stack."""
+    try:
+        result = callback(*args)
+        return bool(result) if probe else result
+    except (Exception, AsyncCancelledError) as error:
+        _release_tracebacks(error, marker)
+        resource = _resource_kind(error)
+        dependency = None if probe else _dependency_kind(error)
+        if isinstance(error, (CancelledError, AsyncCancelledError)):
+            signal = CancelledError
+        elif resource == "memory":
+            signal = MemoryError
+        elif resource == "unspecified":
+            signal = _ParentResourceLimit
+        elif dependency == "runtime":
+            signal = ImportError
+        elif dependency == "dependency":
+            signal = FileNotFoundError
+        else:
+            signal = RuntimeError
+    # Outside the handler, so the fresh signal cannot chain back to the supplier.
+    raise signal
+
+
 def _failure(
     error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank", "propose"],
-    request=None, pixels: memoryview | None = None,
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
-    _release_tracebacks(error, request, pixels)
+    _release_tracebacks(error)
     if isinstance(error, (CancelledError, AsyncCancelledError)):
         return "cancelled", f"{stage}-cancelled"
     if isinstance(error, _SolverLimit):
@@ -465,15 +475,14 @@ class _Session:
             stage = "load"
             verified = MappingProxyType(snapshot)
             if description.reference is None:
-                compute = load(verified)
+                compute = _invoke(load, verified)
                 if not callable(compute):
                     raise ValueError
             else:
                 # Keep the optional numerical stack outside default discovery.
-                from ._reference import Reference, _native_errors
+                from ._reference import Reference, _native
 
-                with _native_errors():
-                    compute = load(verified)
+                compute = _native(load, verified)
                 if type(compute) is not Reference or compute.profile is not description:
                     raise ValueError
                 self._reference = compute
@@ -537,7 +546,7 @@ class _Session:
                     try:
                         stored = _stored(request, self._dimensions, self._reference.check)
                     except (ValueError, TypeError, KeyError, OverflowError) as error:
-                        _release_tracebacks(error, request)
+                        _release_tracebacks(error)
                         return AnalysisFailure(
                             **bindings, operation=operation, stage=stage,
                             status="invalid-input", reason="stored-geometry-or-space",
@@ -545,7 +554,10 @@ class _Session:
                     stage = "analysis"
                     return _reembed(self._reference, request, pixels, stored, self._dimensions, bindings)
                 stage = "analysis"
-                batch = self._compute(request.width, request.height, pixels)
+                if self._reference is None:
+                    batch = _invoke(self._compute, request.width, request.height, pixels)
+                else:
+                    batch = self._reference(request.width, request.height, pixels)
             stage = "result"
             if type(batch) is not tuple:
                 raise ValueError
@@ -559,7 +571,7 @@ class _Session:
                 self._reference.check()
             return result
         except (Exception, AsyncCancelledError) as error:
-            status, reason = _failure(error, stage, request, pixels)
+            status, reason = _failure(error, stage)
             return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)
 
 

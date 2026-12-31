@@ -80,6 +80,41 @@ def session(detector, encoder, check=lambda: None, *, dimension=2, **settings):
     return _Session(profile, assets=ASSETS, load=lambda _: Reference(profile, detector, encoder, check))
 
 
+@pytest.mark.parametrize("source", ["detect", "probe", "truth"])
+def test_reused_signal_cannot_hold_detector_frame(source):
+    import gc
+    import weakref
+
+    frames = []
+    error = CancelledError()
+
+    class Interrupted(Detector):
+        def detect(self, image):
+            frames.append(weakref.ref(image))
+            if source == "detect" and len(frames) == 1:
+                raise error
+            return 1, None
+
+    class Result:
+        def __bool__(self):
+            raise error
+
+    def probe():
+        if len(frames) == 1:
+            if source == "probe":
+                raise error
+            if source == "truth":
+                return Result()
+
+    active = session(Interrupted(), Encoder(), probe)
+    assert active.analyze(REQUEST).status == "cancelled"
+    gc.collect()
+    assert frames[0]() is None
+    assert error.__traceback__ is None
+    source = None
+    assert active.analyze(REQUEST).status == "ok"
+
+
 def test_upright_pixels_and_flip_normalization():
     """Catch double orientation, wrong channel order and averaging raw magnitudes."""
     detector = Detector([FACE])

@@ -1217,12 +1217,17 @@ def test_proposal_reader_failure(target):
     assert active.propose(sample).status == "ok"
 
 
-@pytest.mark.parametrize("failure", ["iteration", "context", "lookup", "coroutine", "async-generator", "vectors"])
+@pytest.mark.parametrize("failure", [
+    "iteration", "context", "lookup", "coroutine", "proxy", "worker", "async-generator", "vectors",
+])
 @pytest.mark.parametrize("history", ["generator", "coroutine"])
-def test_reused_mapping_error_releases_proposal_rows(failure, history):
+@pytest.mark.parametrize("use_session", [False, True])
+def test_reused_mapping_error_releases_only_package_borrows(failure, history, use_session):
     import asyncio
     import gc
     import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from types import MappingProxyType
 
     error = KeyError()
 
@@ -1258,10 +1263,16 @@ def test_reused_mapping_error_releases_proposal_rows(failure, history):
             async def route(task):
                 return await task
 
-            if failure in ("coroutine", "vectors"):
+            if failure in ("coroutine", "vectors", "proxy"):
                 return asyncio.run(route(self.read(key)))
+            if failure == "worker":
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(self.lookup, key).result()
             if failure == "async-generator":
                 return asyncio.run(anext(self.stream(key)))
+            return self.lookup(key)
+
+        def lookup(self, key):
             raise error
 
         async def read(self, key):
@@ -1277,13 +1288,45 @@ def test_reused_mapping_error_releases_proposal_rows(failure, history):
     else:
         rows = Rows(a=face("A"))
         borrowed = weakref.ref(rows)
-    active = session()
-    result = active.propose(request(rows))
-    assert (result.status, result.reason) == ("invalid-input", "invalid-gallery")
+    if failure == "proxy":
+        rows = MappingProxyType(rows)
+    if use_session:
+        active = session()
+        prototypes = Rows(P=("a",))
+        sibling = weakref.ref(prototypes)
+        result = active.propose(request(rows, prototypes=prototypes))
+        assert (result.status, result.reason) == ("invalid-input", "invalid-gallery")
+        del prototypes
+        assert active.propose(request({})).status == "ok"
+    else:
+        # A completed caller task can independently keep its own reader
+        # through a stored error. Exercise the same reader without a session.
+        try:
+            if failure == "vectors":
+                rows["a"].vectors["x"]
+            else:
+                rows[next(iter(rows))]
+        except (ValueError, KeyError):
+            pass
+        else:
+            pytest.fail("reader did not fail")
     del rows
     gc.collect()
-    assert borrowed() is None
-    assert error.__traceback__ is prior
+    if use_session:
+        assert sibling() is None
+    node = error.__traceback__
+    while node is not prior:
+        assert node is not None
+        node = node.tb_next
+    if use_session and failure == "lookup":
+        assert borrowed() is None
+        assert error.__traceback__ is prior
+    else:
+        if not use_session:
+            assert borrowed() is not None
+        error.__traceback__ = prior
+        gc.collect()
+        assert borrowed() is None
 
 
 def test_late_cancellation_resource_and_probe_failures_are_bounded_and_retryable(monkeypatch):

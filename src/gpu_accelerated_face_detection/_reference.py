@@ -2,7 +2,6 @@
 
 import math
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from fractions import Fraction
 from typing import Protocol
 
@@ -10,7 +9,7 @@ import cv2
 import numpy as np
 
 from ._detection import Detection, associate, origins
-from ._session import _poll
+from ._session import _invoke, _poll
 from .analysis import Description, Geometry, MissingReason, Observation, QualityCues
 
 
@@ -151,15 +150,19 @@ def _publish_geometry(box, landmarks):
     return edges, points
 
 
-@contextmanager
-def _native_errors():
+def _opencv(callback, args, kwargs):
     """Translate OpenCV allocation status at the optional provider boundary."""
     try:
-        yield
+        return callback(*args, **kwargs)
     except cv2.error as error:
         if error.code == cv2.Error.StsNoMem:
             raise MemoryError from None
         raise
+
+
+def _native(callback, *args, **kwargs):
+    """Consume native failures before any enclosing generator unwinds."""
+    return _invoke(_opencv, callback, args, kwargs)
 
 
 _MIN_SUM_NORM = 4 * math.ulp(1.)
@@ -280,10 +283,10 @@ class Reference:
         scale = 1. if source else min(1., self.settings.long_edge / max(width, height))
         size = max(1, round(width * scale)), max(1, round(height * scale))
         if scale < 1:
-            image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
-        self.detector.setInputSize(size)
+            image = _native(cv2.resize, image, size, interpolation=cv2.INTER_AREA)
+        _native(self.detector.setInputSize, size)
         self.check()
-        status, rows = self.detector.detect(image)
+        status, rows = _native(self.detector.detect, image)
         self.check()
         if type(status) is not int or status != 1:
             raise ValueError
@@ -317,7 +320,7 @@ class Reference:
     def _feature(self, crop: np.ndarray) -> np.ndarray | None:
         """Detach one SFace row before another call can overwrite it."""
         self.check()
-        raw = self.encoder.feature(crop)
+        raw = _native(self.encoder.feature, crop)
         self.check()
         if type(raw) is not np.ndarray or raw.shape != (1, self.space.dimension) or raw.dtype != np.float32:
             return None
@@ -334,7 +337,7 @@ class Reference:
         points = [v for point in landmarks for v in point]
         # OpenCV 5.1 alignCrop indexes (0, 4+i). A flat array may bind as a column.
         row = np.array([[left, top, right-left, bottom-top, *points, score]], np.float32)
-        crop = self.encoder.alignCrop(image, row)
+        crop = _native(self.encoder.alignCrop, image, row)
         self.check()
         if type(crop) is not np.ndarray or crop.shape != (112, 112, 3) or crop.dtype != np.uint8:
             return None
@@ -343,7 +346,7 @@ class Reference:
     def _embedding(self, crop: np.ndarray) -> bytes | None:
         """Give both normalized views equal weight in the published vector."""
         # feature may consume and recycle the aligned crop's storage.
-        mirror = cv2.flip(crop, 1)
+        mirror = _native(cv2.flip, crop, 1)
         original = self._feature(crop)
         vector = None
         if original is not None:
@@ -369,11 +372,11 @@ class Reference:
                 box=box, landmarks=landmarks, score=face.score, tier="unusable",
                 vectors={}, missing={self.space.id: "unaligned"},
             )
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        gray = _native(cv2.cvtColor, crop, cv2.COLOR_BGR2GRAY)
         (x, y), (a, b) = landmarks[:2]
         cues = QualityCues(
             eye_distance=math.hypot(a-x, b-y), roll_degrees=math.degrees(math.atan2(b-y, a-x)),
-            mean_luma=float(gray.mean()), laplacian_variance=float(cv2.Laplacian(gray, cv2.CV_64F).var()),
+            mean_luma=float(gray.mean()), laplacian_variance=float(_native(cv2.Laplacian, gray, cv2.CV_64F).var()),
         )
         vector = self._embedding(crop)
         return Observation(
@@ -383,12 +386,11 @@ class Reference:
             missing={self.space.id: "invalid-vector"} if vector is None else {},
         )
 
-    @_native_errors()
     def frame(self, width: int, height: int, pixels: memoryview) -> np.ndarray:
         """Convert once for the current call. The session owns this BGR image."""
         self.check()
         rgb = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
-        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        return _native(cv2.cvtColor, rgb, cv2.COLOR_RGB2BGR)
 
     def compatible(self, geometry: Geometry, width: int, height: int) -> bool:
         """Check stored alignment eligibility before allocating a native frame."""
@@ -401,7 +403,6 @@ class Reference:
             and _validated_crop_points(geometry.box, geometry.landmarks) is not None
         )
 
-    @_native_errors()
     def reembed(self, image: np.ndarray, geometry: Geometry) -> bytes | MissingReason:
         """Embed prechecked geometry without running the detector."""
         # alignCrop reads only landmarks. The score slot is unused for stored geometry.
@@ -411,7 +412,6 @@ class Reference:
         vector = self._embedding(crop)
         return "invalid-vector" if vector is None else vector
 
-    @_native_errors()
     def __call__(self, width: int, height: int, pixels: memoryview):
         """Consume the validated borrowed RGB buffer and return local rows."""
         image = self.frame(width, height, pixels)

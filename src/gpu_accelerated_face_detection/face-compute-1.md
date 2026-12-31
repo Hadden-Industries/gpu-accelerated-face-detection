@@ -15,6 +15,12 @@ and `gpu_accelerated_face_detection.gallery`. Their inline annotations and
 Keep buffers, mappings and bindings stable until return. Drop the session
 to release its configuration. Each call supplies its own data.
 
+On success, cancellation or failure the session releases its references
+to borrowed inputs. When consuming a callback failure it detaches the
+current synchronous call from the exception, preserving earlier traceback
+history. Callers remain responsible for references their own readers,
+callbacks and tasks keep, including in stored exceptions from those tasks.
+
 | Method | Request | Complete result | Failure |
 | --- | --- | --- | --- |
 | `describe` | none | `analysis.Description` | |

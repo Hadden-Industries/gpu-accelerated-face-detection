@@ -625,6 +625,64 @@ def test_cancellation_probe_failure_during_gallery_read(error, status, reason):
     assert active.rank(request()).status == "ok"
 
 
+@pytest.mark.parametrize("use_session", [False, True])
+def test_probe_in_caller_handler_keeps_only_caller_owned_history(use_session):
+    class Rows(dict):
+        pass
+
+    error = CancelledError()
+    cause = RuntimeError()
+    error.__cause__ = cause
+
+    def probe():
+        raise error
+
+    holder = session(cancelled=probe) if use_session else [probe]
+
+    def invoke():
+        rows = Rows(request().rows)
+        try:
+            raise KeyError
+        except KeyError as ambient:
+            prior = ambient.__traceback__
+            if use_session:
+                assert holder.rank(request(rows=rows)).status == "cancelled"
+            else:
+                try:
+                    holder[0]()
+                except CancelledError:
+                    # Strip the direct call's stack to isolate the implicit link.
+                    error.__traceback__ = None
+                assert error.__context__ is ambient
+            assert ambient.__traceback__ is prior
+        return weakref.ref(rows)
+
+    borrowed = invoke()
+    gc.collect()
+    assert (borrowed() is None) is use_session
+    assert error.__cause__ is cause
+    if use_session:
+        assert error.__context__ is None
+
+
+def test_future_preserves_previous_evaluation_failure():
+    from gpu_accelerated_face_detection import evaluation as ev
+
+    photo = ev.Photo("p", "e", "f", (ev.Face("a", (0, 0, 20, 10), "a"),))
+    scope = ev.Scope((photo,), (), (), (ev.Probe("a", "known"),))
+    run = ev.Run("single", (ev.ImageResult("p", ()),), (), (), (ev.Query("a", None),), (), 0, 1)
+    with asyncio.Runner() as runner:
+        future = runner.get_loop().create_future()
+        try:
+            ev.score(scope, run, ev.Point(.5, .8))
+        except ValueError as error:
+            prior = error.__traceback__
+            future.set_exception(error)
+        assert future.done()
+        assert session(cancelled=future.result).rank(request()).status == "failed"
+        assert future.exception().__traceback__ is prior
+
+
 @pytest.mark.parametrize("chain", ["cause", "context", "group", "future", "wrapped-future"])
 @pytest.mark.parametrize("generator_history", [True, False])
 def test_nested_probe_failure_preserves_only_prior_traceback(chain, generator_history):
