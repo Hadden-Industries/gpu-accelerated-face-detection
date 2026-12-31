@@ -13,12 +13,27 @@ from `gpu_accelerated_face_detection.review`. Keep the flat upright RGB8
 memoryview stable until return. Omit `small_edge` to use only the configured
 passes. No model is located or activated by this helper.
 
-`FrameReview.observations` keeps all associated rows from that run.
-`visible` hides only cross-view candidates confirmed by one fresh aligned
-context detection. Inspect `sources`, `reasons` and the hidden-to-visible
-key mapping `suppressed` to undo or audit a suggestion. Keys are local to
-one run. These experimental suggestions never change session results or
-stored identities. Cancellation and errors raise without a partial result.
+`FrameReview.observations` keeps every original row, including its vectors
+and missing evidence. Use `visible` for the suggested display. To audit or
+undo a suggestion, look up each hidden key in `observations`. Its `suppressed`
+entry identifies the visible original, `sources` records the underlying
+passes for each row and `reasons` now distinguishes two outcomes.
+
+- `cross-view-containment-automatic` means no extra crop was needed.
+  Complete enclosure qualifies unless there is contrary evidence.
+  Otherwise at least 90% of the smaller box must overlap, with compatible
+  geometry and a larger box at most four times its area.
+- `cross-view-containment-confirmed` means at least one pair covered
+  70% to under 90%. These pairs also need mutual centre containment.
+  One fresh, aligned detection must corroborate the entire group and
+  closely match a usable original's landmarks.
+
+Every pair must agree. Shared passes, conflicting landmarks and competing
+faces can veto the whole suggestion. Below 70% the pair stays separate.
+The highest-scoring eligible original with a vector represents the group,
+with ties going to the earliest original. Keys are local to one run.
+These experimental suggestions never change session results or stored
+identities. Cancellation and errors raise without a partial result.
 
 ### Quality cautions
 

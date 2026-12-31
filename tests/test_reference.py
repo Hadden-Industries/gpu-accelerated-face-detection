@@ -189,12 +189,104 @@ def test_review_quality_rejects_invalid_measurements(changes):
         assess_quality(quality_face(**changes))
 
 
+AUTO = "cross-view-containment-automatic"
+CONFIRMED = "cross-view-containment-confirmed"
+
+
+def context_row(**options):
+    """Cover 132 of the smaller row's 160 pixels while retaining the crop origin."""
+    row = review_row(**options)
+    row[2] = 152
+    return row
+
+
+@pytest.mark.parametrize("x,step,reason", [
+    (520, 0, AUTO), (532, -1, AUTO), (532, 0, AUTO), (532, 1, CONFIRMED),
+    (556, -1, CONFIRMED), (556, 0, CONFIRMED), (556, 1, None),
+])
+def test_review_overlap_of_smaller_box_at_detector_precision(x, step, reason):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    # Right edge 580. Overlap widths of 120, 108 and 84 give 100%, 90% and 70%.
+    other = review_row(x, side=120, scale=.5, shift=-20)
+    if step:
+        other[0] = np.nextafter(np.float32(other[0]), np.float32(other[0]+step))
+    centre = 166 if x == 532 and step > 0 else 178
+    detector = Detector([review_row(side=160, score=.95)], [other], [review_row(centre, centre, 160)])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert len(result.observations) == 2
+    assert len(detector.calls) == (3 if reason == CONFIRMED else 2)
+    assert result.suppressed == ({"1": "0"} if reason else {})
+    assert result.reasons == ({"1": reason} if reason else {})
+
+
+@pytest.mark.parametrize("right,left,reason", [
+    (70, 0, CONFIRMED), (70, 2.**-61, None), (90, 0, AUTO), (90, 2.**-61, CONFIRMED),
+])
+def test_review_preserves_subtraction_residue_at_coverage_thresholds(right, left, reason):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    first = review_row(35, side=160, score=.95)
+    first[:4] = [0, 220, right, 160]
+    other = review_row(50, side=100, scale=.5)
+    other[0] = left
+    detector = Detector([first], [other], [review_row(35, 160, 100)])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert result.observations["1"].box == (2*left, 250, 100, 350)
+    assert right-2*left == right  # Binary64 subtraction alone would erase the distinction.
+    assert len(detector.calls) == (3 if reason == CONFIRMED else 2)
+    assert result.reasons == ({"1": reason} if reason else {})
+
+
+@pytest.mark.parametrize("x,expected", [(620, {"1": "0"}), (621, {})])
+def test_review_only_full_enclosure_ignores_size_and_missing_point_offset(x, expected):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    detector = Detector([review_row(side=320)], [review_row(x, side=80, missing=True, scale=.5, score=.99)])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert result.observations["1"].box == (x-40, 260, x+40, 340)
+    assert not result.observations["1"].vectors and result.observations["0"].vectors
+    assert result.suppressed == expected and len(detector.calls) == 2
+
+
+@pytest.mark.parametrize("x,side,expected", [(560, 100, {"0": "1"}), (561, 96, {})])
+def test_review_high_coverage_needs_size_compatibility_but_not_mutual_centres(x, side, expected):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    other = review_row(x, side=side, shift=-14, scale=.5, score=.99)
+    detector = Detector([review_row()], [other])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert result.observations["1"].box[0] > 500 and result.observations["1"].vectors
+    assert result.suppressed == expected and len(detector.calls) == 2
+
+
+@pytest.mark.parametrize("x", [520, 532])
+def test_review_incompatible_eye_axis_vetoes_automatic_overlap(x):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    other = review_row(x, side=120, scale=.5)
+    other[4:8] = [249, 134, 250, 166]
+    detector = Detector([review_row(side=160)], [other])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert len(result.visible) == 2 and all(face.vectors for face in result.visible.values())
+    assert len(detector.calls) == 2
+
+
+def test_review_same_pass_competitors_prevent_automatic_suppression():
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    detector = Detector([review_row(side=160), review_row(550, side=160)],
+                        [review_row(520, side=120, scale=.5)])
+    result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+    assert len(result.visible) == 3 and not result.suppressed and len(detector.calls) == 2
+
+
 @pytest.mark.parametrize("offset", [50, 56])
 def test_review_uses_published_geometry_without_tiles(offset):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row()], [review_row(x=500+offset, side=120, shift=-32, scale=.5)],
-                        [review_row(208, 208)])
+    detector = Detector([review_row()], [review_row(x=500+offset, side=140, shift=-40, scale=.5)],
+                        [review_row(210, 210)])
     reference = session(detector, Encoder([1, 0], [1, 0]), tiles=False)._reference
     result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
     assert result.observations["1"].landmarks is None
@@ -214,7 +306,9 @@ def test_review_checks_native_crop_points_before_translation(steps):
     assert len(set(local.astype(np.float32))) == (1 if steps == 8 else 2)
     assert len(set((local+300).astype(np.float32))) == 2
     hit[4], hit[6] = eyes
-    detector = Detector([review_row(600, 300, 300)], [review_row(600, 300, 240, scale=.5)], [hit])
+    first = review_row(600, 300, 300)
+    first[2] = 260
+    detector = Detector([first], [review_row(630, 300, 240, shift=-30, scale=.5)], [hit])
     reference = session(detector, Encoder(*([[1, 0]]*4)), tiles=False)._reference
     result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
     assert result.suppressed == ({} if steps == 8 else {"1": "0"})
@@ -224,7 +318,9 @@ def test_review_checks_native_crop_points_before_translation(steps):
 def test_review_requires_distinct_clipped_input(edge, small, distinct):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row(400, 400, 600, scale=min(1, edge/800))],
+    first = review_row(400, 400, 600, scale=min(1, edge/800))
+    first[2] *= .76
+    detector = Detector([first],
                         [review_row(400, 400, 480, scale=small/800)], [review_row(400, 400, 480, scale=.6)])
     reference = session(detector, Encoder(*([[1, 0]]*4)), long_edge=edge)._reference
     result = inspect_frame(reference, 800, 800, memoryview(bytes(800*800*3)), small_edge=small)
@@ -268,7 +364,7 @@ def test_review_retained_failure_releases_borrowed_and_computed_data(kind, monke
             return super().detect(image)
 
     def inputs():
-        reference = review_reference(Interrupted([review_row()], [review_row(side=160, scale=.5)]))
+        reference = review_reference(Interrupted([context_row()], [review_row(side=160, scale=.5)]))
         pixels = memoryview(np.zeros(1280*800*3, np.uint8))
         refs["reference"] = weakref.ref(reference)
         refs["pixels"] = weakref.ref(pixels.obj)
@@ -306,19 +402,19 @@ def test_review_probe_sees_callers_active_exception(kind):
 def test_review_confirms_only_with_fresh_context_and_preserves_originals(missing):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row(missing=missing, score=.95)], [review_row(side=160, scale=.5)],
+    detector = Detector([context_row(missing=missing, score=.95)], [review_row(side=160, scale=.5)],
                         [review_row(200, 200)])
     reference = review_reference(detector)
     with memoryview(bytes(1280*800*3)) as pixels:
         result = inspect_frame(reference, 1280, 800, pixels, small_edge=640)
         assert pixels.nbytes == 1280*800*3
-    assert [size for size, *_ in detector.calls] == [(1280, 800), (640, 400), (400, 400)]
+    assert [size for size, *_ in detector.calls] == [(1280, 800), (640, 400), (380, 400)]
     assert reference.settings.long_edge == 1600
     assert len(reference.encoder.edges) == (2 if missing else 4)
     assert result.sources == {"0": {0}, "1": {1000000}}
     keep, hide = ("1", "0") if missing else ("0", "1")
     assert result.suppressed == {hide: keep}
-    assert set(result.reasons) == {hide}
+    assert result.reasons == {hide: CONFIRMED}
     assert set(result.visible) == {keep}
     assert result.visible[keep] is result.observations[keep]
     assert result.visible[keep].vectors
@@ -337,7 +433,7 @@ def test_review_confirms_only_with_fresh_context_and_preserves_originals(missing
 def test_review_abstains_on_inconclusive_context(hits):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row()], [review_row(side=160, scale=.5)], hits)
+    detector = Detector([context_row()], [review_row(side=160, scale=.5)], hits)
     result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
     assert len(detector.calls) == 3
     assert result.visible == result.observations and len(result.visible) == 2
@@ -361,24 +457,25 @@ def test_review_tolerates_one_drifting_point_but_preserves_conflicting_faces(con
         other[12] += 28
         other[11] -= 50
     nearby = review_row(x=695)
-    detector = Detector([review_row(), nearby], [other], [review_row(200, 200), review_row(395, 200, 120)])
+    detector = Detector([context_row(), nearby], [other], [review_row(200, 200), review_row(395, 200, 120)])
     result = inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
     assert result.suppressed == ({"2": "0"} if conflict == "outlier" else {})
     assert result.observations["2"].vectors
     assert "1" in result.visible
 
 
-def test_review_requires_a_usable_original_vector_for_confirmation():
+@pytest.mark.parametrize("first", [context_row(), review_row()])
+def test_review_requires_a_usable_original_vector_for_confirmation(first):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row()], [review_row(side=160, scale=.5)], [review_row(200, 200)])
+    detector = Detector([first], [review_row(side=160, scale=.5)], [review_row(200, 200)])
     reference = review_reference(detector)
     reference.encoder.outputs = iter([[0, 0]]*4)
     result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
     assert not result.suppressed and len(detector.calls) == 2
 
 
-@pytest.mark.parametrize("other", [review_row(x=715), review_row(shift=55), review_row(x=550, missing=True)])
+@pytest.mark.parametrize("other", [review_row(x=715), review_row(shift=55), review_row(x=551, missing=True)])
 def test_review_preserves_adjacent_faces_reflections_and_uncertain_offsets(other):
     from gpu_accelerated_face_detection.review import inspect_frame
 
@@ -445,7 +542,7 @@ def test_review_same_pass_and_shared_fused_view_are_never_suppressed():
 def test_review_fault_aborts_without_partial_publication(cancel):
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row()], [review_row(side=160, scale=.5)], [review_row(200, 200)])
+    detector = Detector([context_row()], [review_row(side=160, scale=.5)], [review_row(200, 200)])
 
     def check():
         if len(detector.calls) == 3:
@@ -455,6 +552,20 @@ def test_review_fault_aborts_without_partial_publication(cancel):
 
     with pytest.raises(CancelledError if cancel else RuntimeError):
         inspect_frame(review_reference(detector, check), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_review_one_borderline_pair_requires_context_for_every_member(confirmed):
+    from gpu_accelerated_face_detection.review import inspect_frame
+
+    # Each neighbour covers 145/160. The endpoints only cover 130/160.
+    detector = Detector([review_row(985, side=160, scale=.8)], [review_row(1000, side=160)],
+                        [review_row(295, side=160)], [review_row(175, 175, 160)] if confirmed else [])
+    result = inspect_frame(review_reference(detector), 2000, 1000, memoryview(bytes(2000*1000*3)))
+    assert result.sources == {"0": {0}, "1": {1}, "2": {2}}
+    assert len(detector.calls) == 4
+    assert result.suppressed == ({"1": "0", "2": "0"} if confirmed else {})
+    assert result.reasons == ({"1": CONFIRMED, "2": CONFIRMED} if confirmed else {})
 
 
 @pytest.mark.parametrize("chain", [True, False])
@@ -470,13 +581,15 @@ def test_review_complete_three_view_agreement_or_no_suppression(chain):
     result = inspect_frame(review_reference(detector), 2000, 1000, memoryview(bytes(2000*1000*3)))
     assert result.sources == {"0": {0}, "1": {1}, "2": {2}}
     assert result.suppressed == ({} if chain else {"1": "0", "2": "0"})
-    assert len(detector.calls) == (3 if chain else 4)
+    assert len(detector.calls) == 3
 
 
 def test_review_clips_expanded_context_before_downscaling_and_restores_offset():
     from gpu_accelerated_face_detection.review import inspect_frame
 
-    detector = Detector([review_row(200, 400, 400)], [review_row(200, 400, 320, scale=.5)],
+    first = review_row(200, 400, 400)
+    first[2] = 340
+    detector = Detector([first], [review_row(240, 400, 320, shift=-40, scale=.5)],
                         [review_row(200, 400, 400, scale=.6)])
     reference = review_reference(detector)
     result = inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
@@ -489,7 +602,7 @@ def test_review_validates_remaining_context_rows_after_competitor():
     from gpu_accelerated_face_detection.review import inspect_frame
 
     bad = review_row(200, 200, score=2)
-    detector = Detector([review_row()], [review_row(side=160, scale=.5)],
+    detector = Detector([context_row()], [review_row(side=160, scale=.5)],
                         [review_row(200, 200), review_row(220, 200), bad])
     with pytest.raises(ValueError):
         inspect_frame(review_reference(detector), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)

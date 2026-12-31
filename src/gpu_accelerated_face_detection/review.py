@@ -4,6 +4,7 @@ from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Mapping
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from math import ceil, floor
 from sys import maxsize
 from types import MappingProxyType
@@ -24,6 +25,7 @@ class FrameReview:
     """Keep every original result and its raw pass IDs, even when hidden.
 
     Suppressed keys map directly to visible representatives in this frame.
+    Reasons distinguish automatic containment from fresh context confirmation.
     No decision describes identity or transfers to another analysis.
     """
 
@@ -183,16 +185,28 @@ def _consistent(first, second):
 
 
 def _relation(first, second):
-    """Ignore incidental overlap. Competitors must agree to be hidden together."""
+    """Classify coverage of the smaller published half-open box."""
     l, t, r, b = first.box
     x, y, u, v = second.box
+    if (l <= x and t <= y and r >= u and b >= v) or (x <= l and y <= t and u >= r and v >= b):
+        # Missing points alone cannot contradict complete enclosure.
+        if first.landmarks is None or second.landmarks is None or _consistent(first, second):
+            return "automatic"
+        return "competitor"
+
+    # Even the first subtraction can erase a small offset at a cut-off.
+    l, t, r, b = map(Fraction, first.box)
+    x, y, u, v = map(Fraction, second.box)
     area = max(0, min(r, u)-max(l, x))*max(0, min(b, v)-max(t, y))
-    a, d = (r-l)*(b-t), (u-x)*(v-y)
+    small, large = sorted(((r-l)*(b-t), (u-x)*(v-y)))
     mutual = _covers(first.box, _centre(second.box)) and _covers(second.box, _centre(first.box))
-    if not mutual and 2*area < min(a, d):
+    if not mutual and 2*area < small:
         return "incidental"
-    if mutual and 5*area >= 4*min(a, d) and max(a, d) <= 4*min(a, d) and _consistent(first, second):
-        return "candidate"
+    if 10*area >= 7*small and large <= 4*small and _consistent(first, second):
+        if 10*area >= 9*small:
+            return "automatic"
+        if mutual:
+            return "contextual"
     return "competitor"
 
 
@@ -213,18 +227,21 @@ def _isolated_groups(faces, original, sources, check):
     indexed = [replace(face, source=i) for i, face in enumerate(faces)]
     parts = UnionFind()
     degree = [0]*len(faces)
+    contextual = set()
     for i, j in _overlapping_pairs(indexed, regions, check, required=regions):
         relation = _relation(original[str(i)], original[str(j)])
         if relation == "incidental":
             continue
         parts.union(i, j)
-        if relation == "candidate" and sources[str(i)].isdisjoint(sources[str(j)]):
+        if relation in ("automatic", "contextual") and sources[str(i)].isdisjoint(sources[str(j)]):
             degree[i] += 1
             degree[j] += 1
+            if relation == "contextual":
+                contextual.add(i)  # One endpoint marks the whole connected component.
     for part in parts.to_sets():
         check()
         if all(degree[i] == len(part)-1 for i in part):
-            yield sorted(part)
+            yield sorted(part), not contextual.isdisjoint(part)
 
 
 def _confirmed(reference, image, group, small_edge):
@@ -336,14 +353,25 @@ def _inspect(
     dimensions = {reference.space.id: reference.space.dimension}
     original = _observations(rows, (), width, height, dimensions, reference.check)
     suppressed = {}
-    for indices in _isolated_groups(faces, original, sources, reference.check):
+    reasons = {}
+    for indices, contextual in _isolated_groups(faces, original, sources, reference.check):
         group = {str(i): original[str(i)] for i in indices}
-        if any(face.vectors for face in group.values()):
+        anchors = [key for key, face in group.items() if face.vectors]
+        if not anchors:
+            continue
+        if contextual:
             best = _confirmed(reference, image, group, small_edge)
-            if best is not None:
-                suppressed.update((key, best) for key in group if key != best)
+            reason = "cross-view-containment-confirmed"
+        else:
+            # Sorted original indices break score ties in both paths.
+            best = max(anchors, key=lambda key: group[key].score)
+            reason = "cross-view-containment-automatic"
+        if best is not None:
+            for key in group:
+                if key != best:
+                    suppressed[key] = best
+                    reasons[key] = reason
     visible = {key: face for key, face in original.items() if key not in suppressed}
-    reasons = {key: "cross-view-containment-confirmed" for key in suppressed}
     reference.check()
     return FrameReview(original, MappingProxyType(sources), MappingProxyType(visible),
                        MappingProxyType(suppressed), MappingProxyType(reasons))
