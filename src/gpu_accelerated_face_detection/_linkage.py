@@ -9,7 +9,59 @@ from ._ranking import _dot
 from .gallery import Evidence
 
 
-def _nominate(representatives, rows, contributing, score, check):
+def _has_independent_event(left, right):
+    """At least one orientation needs an event absent from the other core."""
+    return left.keys() != right.keys()
+
+
+def _slots(cores, rows, contributing, check):
+    """Share a vote only between frames with identical discovery conflicts.
+
+    Refine equal frames one active candidate at a time. This compares
+    effective exclusions, including photo bystanders, in linear space
+    without materializing every pair in a crowded photo.
+    """
+    frames, by_root, by_photo = {}, {}, {}
+    slots = {}
+    for core in cores:
+        check()
+        key = core.clear[0]
+        burst = rows[key].burst
+        if burst and len(core.members) == 1:
+            slots[core] = frames.setdefault((burst, contributing[key]), object())
+            by_photo.setdefault(rows[key].photo, []).append(core)
+            for root in core.roots:
+                by_root[root] = core
+        else:
+            yield core
+
+    for other in cores:
+        check()
+        excluded = set()
+        for root in other.blocked:
+            check()
+            if root in by_root:
+                excluded.add(by_root[root])
+        for photo in other.photos:
+            check()
+            excluded.update(by_photo.get(photo, ()))
+        # A core never excludes itself. Two frames from the same
+        # photo thus have distinct sets of exclusions.
+        excluded.discard(other)
+        split = {}
+        for core in excluded:
+            check()
+            slots[core] = split.setdefault(slots[core], object())
+
+    first = {}
+    for core, slot in slots.items():
+        check()
+        if slot not in first or core.clear[0] < first[slot].clear[0]:
+            first[slot] = core
+    yield from first.values()
+
+
+def _nominate(representatives, rows, bursts, contributing, score, check):
     """Nominate mutual top-two or directed top-two with a shared neighbor.
 
     Each core gets at most two votes, ordered by best real representative
@@ -18,27 +70,15 @@ def _nominate(representatives, rows, contributing, score, check):
     nomination slot, in both directions. Keep all other copies unassigned,
     since equal scoring vectors never establish an identity.
     """
-    photos = Counter()
-    for core in representatives:
-        check()
-        photos.update(core.photos)
-    slots = {}
-    for core in representatives:
-        check()
-        key = core.clear[0]
-        row = rows[key]
-        if row.burst and len(core.members) == 1 and not core.blocked and photos[row.photo] == 1:
-            slot = row.burst, contributing[key]
-        else:
-            slot = core
-        if slot not in slots or key < slots[slot].clear[0]:
-            slots[slot] = core
+    slots = tuple(_slots(representatives, rows, contributing, check))
     nearest = {}
-    for source in slots.values():
+    for source in slots:
         candidates = []
-        for target in slots.values():
+        for target in slots:
             check()
             if source == target or source.conflict(target):
+                continue
+            if not _has_independent_event(bursts[source], bursts[target]):
                 continue
             choice = None
             for first in representatives[source]:
@@ -106,6 +146,8 @@ def _comparisons(left, right, check, sizes=None):
     event on either side there is no supported comparison. Unknown events
     have observation-specific keys, so only reliable events can overlap.
     """
+    if not _has_independent_event(left, right):
+        return
     # Uniform cores need only the number of bursts of each size. Reuse
     # the full histograms and discount shared events on just one side.
     full = sizes or (left.values(), right.values())
@@ -131,8 +173,7 @@ def _comparisons(left, right, check, sizes=None):
                 if event not in shared:
                     independent.append(batch)
         yield independent, full[1 - side]
-    if len(shared) < max(len(left), len(right)):
-        yield full
+    yield full
 
 
 def _uniform_linkage(left, right, dot, check):
@@ -183,8 +224,8 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
         for key in core.clear:
             check()
             contributing[key] = tuple(vectors[key][branch] for branch, weight in weights if weight)
-    edges = _nominate(representatives, rows, contributing, score, check)
     bursts = {core: _bursts(core.clear, rows, check) for core in cores}
+    edges = _nominate(representatives, rows, bursts, contributing, score, check)
     means = {core: _mean(batch, vectors, weights, check) for core, batch in bursts.items()}
     # Each mean performs two fsum/divide steps on vectors with L2 norm
     # <= 1 + 1e-5. Dot products and the nonnegative unit-sum fusion do not

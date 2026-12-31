@@ -214,9 +214,11 @@ def _assign(anonymous, known, rows, score, limits, check, review):
         if len(targets) == 1 and not reasons:
             pending.append((core, targets.pop(), evidence))
             continue
-        if targets:
+        if len(targets) > 1:
             reasons.add("competing-people")
-        discoverable = bool(core.clear) and reasons <= {
+        # A partial match holds the owner component even when every
+        # remaining query would separately qualify for discovery.
+        discoverable = not targets and bool(core.clear) and reasons <= {
             "no-example", "below-threshold", "excluded", "same-photo",
         }
         if discoverable:

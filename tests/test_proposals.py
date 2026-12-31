@@ -216,6 +216,27 @@ def partition(result):
     return set(members)
 
 
+def test_identical_event_sets_cannot_displace_independent_neighbors():
+    provider = session()
+    for pairs in (("a",), ("a", "b", "c")):
+        rows = {k: face(k, math.cos(math.radians(angle))) for k, angle in (("q", 10), ("z", 40))}
+        for angle, name in enumerate(pairs):
+            for event in "12":
+                key = name + event
+                rows[key] = replace(face(key, math.cos(math.radians(angle))), burst=event)
+        owner = gallery.Constraints(
+            links=tuple((name + "1", name + "2") for name in pairs),
+            separations=tuple((k, name + "1") for name in pairs for k in ("z" if name == "a" else "qz")),
+        )
+        sample = request(rows, constraints=owner)
+        result = provider.propose(sample)
+        assert ("a1", "a2", "q") in partition(result)
+        assert result.groups[0].scores[0].score == pytest.approx(math.cos(math.radians(10)))
+        assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
+            owner, links=owner.links[::-1], separations=owner.separations[::-1],
+        ))) == result
+
+
 @pytest.mark.parametrize("middle, last, joined", [
     (70, 100, False), (65, 95, False), (70, 110, False), (60, 78, True),
 ])
@@ -332,6 +353,49 @@ def test_uniform_linkage_preserves_both_roundings_and_overlap_guards(shared, rev
     above = math.nextafter(expected, math.inf)
     refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
     assert partition(refused) == {tuple(sorted(k for k in rows if k.startswith(p))) for p in "ab"}
+
+
+@pytest.mark.parametrize("rejections", [
+    (), (("x1", "P"),), (("x2", "P"),), (("x1", "P"), ("x2", "P")),
+    (("x1", "P"), ("x2", "R")),
+])
+def test_only_active_discovery_conflicts_distinguish_repeated_frames(rejections):
+    rows = {k: face(k, math.cos(math.radians(angle)))
+            for k, angle in (("a", 40), ("q", 70), ("b", 74), ("p", 150), ("r", 170))}
+    for key in ("x1", "x2"):
+        rows[key] = replace(face(key, math.cos(math.radians(75))), burst="X")
+    owner = gallery.Constraints(memberships=(("p", "P"), ("r", "R")),
+                                separations=(("q", "b"),), rejections=rejections)
+    provider = session()
+    bystander = rows | {"y": face("x1", -1.)}
+    for current, conflicts, exchangeable in (
+        (rows, (), True),
+        (bystander, (("x2", "y"),), True),
+        (bystander, (), False),
+        (rows | {"y": face("y", -1.)}, (("x2", "y"),), False),
+    ):
+        # A bystander in x1's photo distinguishes the frames unless x2
+        # also conflicts with that same candidate through an owner fact.
+        facts = replace(owner, separations=owner.separations + conflicts)
+        result = provider.propose(request(current, constraints=facts))
+        assert (("a", "q") in partition(result)) is exchangeable
+        assert ("q" in result.unassigned) is not exchangeable
+        assert all(not {"q", "b"} <= set(group.members) for group in result.groups)
+        assert provider.propose(request(dict(reversed(current.items())), constraints=replace(
+            facts, memberships=facts.memberships[::-1], separations=facts.separations[::-1],
+            rejections=rejections[::-1],
+        ))) == result
+
+
+@pytest.mark.parametrize("same_photo", [True, False])
+def test_mutually_excluded_frames_keep_separate_votes(same_photo):
+    rows = angles(1, 2)
+    rows.update(x=face("scene"), y=replace(face("scene"), photo="scene" if same_photo else "other"))
+    exclusions = (("a", "b"),) if same_photo else (("a", "b"), ("x", "y"))
+    sample = request(rows, constraints=gallery.Constraints(separations=exclusions))
+    result = session().propose(sample)
+    assert partition(result) == {("a", "x"), ("b", "y")}
+    assert session().propose(replace(sample, rows=dict(reversed(rows.items())))) == result
 
 
 def test_exchangeable_frames_cannot_nominate_again_after_the_first_joins():
@@ -488,6 +552,31 @@ def test_no_provisional_teaching_or_cross_component_exclusion_bypass():
     assert session().propose(replace(sample, prototypes={"P": ("z",)})).status == "invalid-input"
     weak_only = request({key: rows[key] for key in "abc"})
     assert session().propose(weak_only).unassigned == ("a", "b", "c")
+
+
+@pytest.mark.parametrize("tier", ["clear", "weak"])
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+@pytest.mark.parametrize("angle, reason", [(50, "support"), (60, "below-threshold"), (40, "margin")])
+def test_partial_linked_agreement_is_held_with_actual_reason(tier, mode, angle, reason):
+    rows = angles(0, 20, 0, angle, angle / 2)
+    prototypes = {"P": ("a", "b")}
+    if reason == "margin":
+        rows["f"] = face("f", .5)  # 60 degrees, tied with b for d.
+        prototypes["Q"] = ("f",)
+    for key in "cd":
+        rows[key] = replace(rows[key], tier=tier)
+    # e would link to c and d if partial agreement allowed discovery.
+    owner = known(prototypes, links=(("c", "d"),),
+                  rejections=tuple(("e", person) for person in prototypes))
+    sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode)
+    provider = session()
+    result = provider.propose(sample)
+    assert membership(result) == prototypes | {None: ("c", "d")}
+    assert result.unassigned == ("e",)
+    assert result.review["c"] == result.review["d"] == (reason,)
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())), constraints=replace(
+        owner, memberships=owner.memberships[::-1], links=(("d", "c"),),
+    ))) == result
 
 
 def test_ambiguous_clear_and_disputed_linked_queries_stay_out_of_discovery():
