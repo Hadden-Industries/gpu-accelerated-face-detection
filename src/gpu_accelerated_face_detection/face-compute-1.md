@@ -164,15 +164,15 @@ from gpu_accelerated_face_detection import analysis, gallery, open_gallery_cuda
 
 torch.backends.cuda.matmul.fp32_precision = "ieee"
 session = open_gallery_cuda(
-    profile="single-1", spaces=(analysis.Space(id="x", dimension=2),),
-    policy=analysis.Policy(id="test-1", weights=(("x", 1.0),), thresholds=()),
+    profile="cuda-trial-1", spaces=(analysis.Space(id="x", dimension=2),),
+    policy=analysis.Policy(id="cuda-trial-rank-1", weights=(("x", 1.0),), thresholds=()),
 )
 info = session.describe()
 if info.operations != ("rank",) or info.providers != ("torch-cuda:0-float32", "cpu-float64"):
     raise SystemExit("CUDA ranking unavailable")
 v = {"x": struct.pack("<ff", 1, 0)}
 result = session.rank(gallery.RankRequest(
-    token="t", profile="single-1", revision="r", policy="test-1", limit=1,
+    token="t", profile="cuda-trial-1", revision="r", policy="cuda-trial-rank-1", limit=1,
     query=gallery.Query(observation="q", photo="A", vectors=v),
     rows={"b": gallery.GalleryRow(photo="B", tier="clear", vectors=v)},
 ))
