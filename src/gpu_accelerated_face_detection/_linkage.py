@@ -193,7 +193,7 @@ def _estimates(batches, means, weights, check):
 
 
 class _BatchTokens:
-    """Intern exact multisets of contributing vectors for one discovery.
+    """Intern multisets of numerically interchangeable inputs for one discovery.
 
     Components grow only by disjoint unions. A member and batch size
     identify unchanged inputs, even when a core absorbs other events.
@@ -202,19 +202,56 @@ class _BatchTokens:
     """
 
     def __init__(self, contributing, check):
-        self.contributing = contributing
+        self.inputs = contributing
         self.check = check
         self.batches = {}
         self.shapes = {}
 
+    def refine(self, score):
+        """Find equal rounded score rows without keeping a score matrix.
+
+        Split by one column at a time, including diagonal scores. Even a
+        singleton still probes all unresolved classes. Symmetry then permits
+        substituting either operand in a reduction for this fixed gallery.
+        """
+        representatives = {}
+        for key, vector in self.inputs.items():
+            self.check()
+            representatives.setdefault(vector, key)
+        unresolved = [representatives.values()]
+        for probe in representatives.values():
+            remaining = []
+            for group in unresolved:
+                split = {}
+                for key in group:
+                    self.check()
+                    split.setdefault(score(key, probe), []).append(key)
+                remaining.extend(part for part in split.values() if len(part) > 1)
+            unresolved = remaining
+            if not unresolved:
+                return False
+
+        for group in unresolved:
+            for key in group:
+                self.check()
+                representatives[self.inputs[key]] = group[0]
+        inputs = {}
+        for key, vector in self.inputs.items():
+            self.check()
+            inputs[key] = representatives[vector]
+        self.inputs = inputs
+        self.batches.clear()
+        self.shapes.clear()
+        return True
+
     def token(self, batch):
         identity = batch[0], len(batch)
         if identity not in self.batches:
-            vectors = Counter()
+            counts = Counter()
             for key in batch:
                 self.check()
-                vectors[self.contributing[key]] += 1
-            shape = frozenset(vectors.items())
+                counts[self.inputs[key]] += 1
+            shape = frozenset(counts.items())
             # Raw sums may outlive this shape. Never recycle their tokens.
             self.batches[identity] = shape, self.shapes.setdefault(shape, object())
         return self.batches[identity][1]
@@ -252,9 +289,17 @@ class _Extensions:
         self.batches = batches
         self.raw = OrderedDict()
         self.pending = {}
+        self.evicted = False
+        self.tried_refinement = False
 
     def begin_join(self, left, right, bursts):
         """Invalidate only reductions whose endpoints are about to change."""
+        # Pay for at most one O(N²D) refinement, only under cache pressure
+        # and between rounds. Pending sums refer to real batches, not tokens.
+        if self.evicted and not self.tried_refinement:
+            if self.batches.refine(self.score):
+                self.raw.clear()
+            self.tried_refinement = True
         predecessors = {}
         for key in tuple(self.pending):
             self.check()
@@ -324,6 +369,7 @@ class _Extensions:
                 self.raw.move_to_end(pair)
                 if len(self.raw) > self.limit:
                     self.raw.popitem(last=False)
+                    self.evicted = True
                 # Both the direct sum and the outer sum round *before*
                 # division. Neither mean recovers its unrounded numerator.
                 total -= Fraction(float(before) / (len(prior) * len(rival)))

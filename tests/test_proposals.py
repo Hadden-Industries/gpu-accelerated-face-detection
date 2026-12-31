@@ -742,12 +742,15 @@ def test_interleaved_extensions(monkeypatch, size, repeated, bridge):
     assert 0 < max(forward, calls) <= 2 * len(rows)**2
 
 
-@pytest.mark.parametrize("size, perturb", [(40, 0.), (5, 2**-24)])
-def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
+@pytest.mark.parametrize("size, perturb, distinct", [
+    (40, 0., False), (5, 2**-24, False), (40, 0., True), (40, 2**-24, True),
+])
+def test_equivalent_multi_event_extensions(monkeypatch, size, perturb, distinct):
     from gpu_accelerated_face_detection import _proposals
 
     # Distinct photos in eight events per owner component. The tiny
-    # coordinate distinguishes components without changing rounded dots.
+    # coordinate distinguishes components or even individual frames without
+    # changing rounded dots. Distinct frames exhaust the raw pair cache.
     coefficients = [1 - 2**-18] * 8
     coefficients[-1] -= perturb
     rows = {key: face(key) for key in ("a", "b")}
@@ -758,8 +761,9 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
         first = f"c{i:02}-0"
         for event, c in enumerate(coefficients):
             key = f"c{i:02}-{event}"
+            index = 8 * i + event if distinct else i
             rows[key] = replace(face(key), burst=str(event),
-                                vectors={"x": struct.pack("<ff", c, i * 2**-80)})
+                                vectors={"x": struct.pack("<ff", c, index * 2**-80)})
             if key != first:
                 links.append(owner_pair(first, key))
         # Each prior component contributes once within each event pair.
@@ -772,10 +776,14 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
     direct = _proposals._dot
     calls = 0
 
-    def count(*args):
-        nonlocal calls
+    diagonal = None
+
+    def count(left, right, weights):
+        nonlocal calls, diagonal
         calls += 1
-        return direct(*args)
+        if left is right and diagonal is None:
+            diagonal = calls
+        return direct(left, right, weights)
 
     monkeypatch.setattr(_proposals, "_dot", count)
     sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
@@ -785,7 +793,18 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
     assert partition(result) == {tuple(rows)}
     assert [(s.first, s.second, s.score) for s in result.groups[0].scores] == expected
     assert 0 < calls <= 2 * len(rows)**2
-    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
+    calls = 0
+    reverse = replace(sample, rows=dict(reversed(rows.items())),
+                      constraints=gallery.Constraints(links=tuple(reversed(links))))
+    assert provider.propose(reverse) == result
+    assert 0 < calls <= 2 * len(rows)**2
+    if distinct and not perturb:
+        # Only the refinement compares an observation against itself.
+        diagonal = None
+        interrupted = session(cancelled=lambda: diagonal is not None).propose(sample)
+        assert interrupted.status == "cancelled" and not hasattr(interrupted, "groups")
+        assert calls == diagonal
+        assert provider.propose(sample) == result
     if perturb:
         above = session((("linkage", math.nextafter(cutoff, math.inf)),) + THRESHOLDS[1:])
         # All subsequent joins tie at this cutoff.
@@ -793,6 +812,27 @@ def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
         assert partition(above.propose(sample)) == {
             ids[:10], *(ids[start:start + 8] for start in range(10, len(ids), 8)),
         }
+
+
+@pytest.mark.parametrize("singleton", [False, True])
+def test_reduction_tokens_distinguish_the_last_score_column(singleton):
+    from gpu_accelerated_face_detection import _linkage
+
+    # A and B have identical rounded rows. C differs only against the
+    # last probe, either itself or a singleton isolated by the first probe.
+    vectors = {"a": (1., 0.), "b": (1., 2**-80),
+               "c": (1., 2**-30 if singleton else 2**-20)}
+    if singleton:
+        vectors["d"] = (1 - 2**-18, 2**-13)
+
+    def score(left, right):
+        return math.sumprod(vectors[left], vectors[right])
+
+    assert [key for key in vectors if score("a", key) != score("c", key)] == [next(reversed(vectors))]
+    tokens = _linkage._BatchTokens(vectors, lambda: None)
+    assert tokens.token(["a"]) != tokens.token(["b"])
+    tokens.refine(score)
+    assert tokens.token(["a"]) == tokens.token(["b"]) != tokens.token(["c"])
 
 
 @pytest.mark.parametrize("linked, repeated, outlier, shared", [
