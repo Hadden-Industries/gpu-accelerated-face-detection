@@ -2587,6 +2587,91 @@ def test_failed_original_never_needs_flip():
     assert face.missing == {"xy": "invalid-vector"}
 
 
+@pytest.mark.parametrize("declared", [1, 2, 3])
+def test_stored_cardinality_before_inference(declared):
+    class Records(dict):
+        def __len__(self):
+            return declared
+
+    request = reembed_request()
+    encoder = Encoder(*([[1, 0]] * 4))
+    result = session(Detector(), encoder).reembed(replace(request, geometry=Records(request.geometry)))
+    if declared == 2:
+        assert result.status == "ok" and result.vectors.keys() == request.geometry.keys()
+    else:
+        assert result.status == "invalid-input" and result.reason == "stored-geometry-or-space"
+        assert not encoder.aligned
+
+
+@pytest.mark.parametrize("error, status", [
+    (ValueError, "failed"), (KeyError, "failed"), (TypeError, "failed"),
+    (OverflowError, "failed"), (MemoryError, "resource-limit"),
+])
+def test_stored_probe_failure(error, status):
+    def check():
+        raise error("private")
+
+    encoder = Encoder()
+    result = session(Detector(), encoder, check).reembed(reembed_request())
+    assert result.status == status and "private" not in repr(result)
+    assert not encoder.aligned
+
+
+@pytest.mark.parametrize("phase", ["row", "pair"])
+def test_result_probe_failure(monkeypatch, phase):
+    from gpu_accelerated_face_detection import _reference, _session
+
+    pending = False
+
+    def check():
+        if pending:
+            raise ValueError("private")
+
+    def batch(self, width, height, pixels):
+        nonlocal pending
+        pending = phase == "row"
+        return (("a", face), ("b", face)), (analysis.Pair(first="a", second="b", kind="unknown"),)
+
+    def pairs(*args):
+        nonlocal pending
+        pending = True
+        return validate(*args)
+
+    face, = session(Detector([FACE]), Encoder([1, 0], [1, 0])).analyze(REQUEST).observations.values()
+    validate = _session._validate_pairs
+    monkeypatch.setattr(_session, "_validate_pairs", pairs)
+    monkeypatch.setattr(_reference.Reference, "__call__", batch)
+    result = session(Detector(), Encoder(), check).analyze(REQUEST)
+    assert (result.status, result.reason) == ("failed", "result-failed")
+
+
+@pytest.mark.parametrize("operation", ["analyze", "reembed"])
+def test_cancel_before_result_publication(monkeypatch, operation):
+    from concurrent.futures import CancelledError
+    from gpu_accelerated_face_detection import _session
+
+    pending = False
+
+    def check():
+        if pending:
+            raise CancelledError
+
+    name = "Analysis" if operation == "analyze" else "Reembedding"
+    build = getattr(_session, name)
+
+    def finish(**fields):
+        nonlocal pending
+        result = build(**fields)
+        pending = True
+        return result
+
+    monkeypatch.setattr(_session, name, finish)
+    active = session(Detector([FACE]), Encoder(*([[1, 0]] * 4)), check)
+    result = active.analyze(REQUEST) if operation == "analyze" else active.reembed(reembed_request())
+    assert pending and isinstance(result, analysis.AnalysisFailure)
+    assert result.status == "cancelled"
+
+
 def test_reembed_cancellation_during_validation():
     """A cancellation probe must interrupt even a large geometry submission."""
     from concurrent.futures import CancelledError

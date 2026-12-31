@@ -68,8 +68,17 @@ def _unit_vector(payload: bytes, dimension: int) -> bool:
     """Check serialized FP32 values in their declared byte order."""
     if type(payload) is not bytes or len(payload) != 4 * dimension:
         return False
-    norm = math.hypot(*struct.unpack(f"<{dimension}f", payload))
-    return abs(norm - 1.0) <= UNIT_NORM_TOLERANCE
+    values = struct.unpack(f"<{dimension}f", payload)
+    error = abs(math.hypot(*values) - 1.0)
+    # Near either limit, hypot can round two distinct norms to the same float.
+    # This guard selects exact evaluation only, never a wider admission band.
+    if abs(error - UNIT_NORM_TOLERANCE) <= 2 * math.ulp(1.0):
+        from fractions import Fraction
+
+        tolerance = Fraction(str(UNIT_NORM_TOLERANCE))
+        squared = sum(Fraction(value) ** 2 for value in values)
+        return (1 - tolerance) ** 2 <= squared <= (1 + tolerance) ** 2
+    return error <= UNIT_NORM_TOLERANCE
 
 
 def _validate_geometry(face: Observation | Geometry, width: int, height: int) -> None:
@@ -96,6 +105,15 @@ def _validate_geometry(face: Observation | Geometry, width: int, height: int) ->
             raise ValueError
 
 
+def _poll(probe: Callable[[], bool | None]) -> None:
+    """Keep probe failures distinct from defects in the input being validated."""
+    try:
+        if probe():
+            raise CancelledError
+    except (ValueError, KeyError, TypeError, OverflowError):
+        raise RuntimeError from None
+
+
 def _stored(
     request: ReembedRequest, dimensions: dict[str, int], check: Callable[[], None],
 ) -> dict[str, Geometry]:
@@ -106,9 +124,10 @@ def _stored(
         or not isinstance(request.geometry, Mapping)
     ):
         raise ValueError
+    expected = len(request.geometry)
     result = {}
     for key in request.geometry:
-        check()
+        _poll(check)
         if not _identifier(key) or key in result:
             raise ValueError
         face = request.geometry[key]
@@ -120,6 +139,8 @@ def _stored(
             raise ValueError
         _validate_geometry(face, face.width, face.height)
         result[key] = face
+    if len(result) != expected:
+        raise ValueError
     return result
 
 
@@ -144,8 +165,9 @@ def _reembed(
             missing[key] = MappingProxyType({space: value})
         else:
             raise ValueError
-    reference.check()
-    return Reembedding(**bindings, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
+    result = Reembedding(**bindings, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
+    _poll(reference.check)
+    return result
 
 
 def _observation(
@@ -199,7 +221,7 @@ def _observations(
     observations = {}
     for row in rows:
         if check is not None:
-            check()
+            _poll(check)
         if type(row) is not tuple:
             raise ValueError
         key, face = row
@@ -219,7 +241,7 @@ def _validate_pairs(
     seen = set()
     for pair in pairs:
         if check is not None:
-            check()
+            _poll(check)
         if (
             type(pair) is not Pair or type(pair.kind) is not str
             or pair.kind not in ("distinct", "possible-repeat", "unknown")
@@ -453,7 +475,10 @@ class _Session:
                 rows, pairs, request.width, request.height, self._dimensions,
                 self._reference.check if self._reference is not None else None,
             )
-            return Analysis(**bindings, observations=observations, pairs=pairs)
+            result = Analysis(**bindings, observations=observations, pairs=pairs)
+            if self._reference is not None:
+                _poll(self._reference.check)
+            return result
         except (Exception, AsyncCancelledError) as error:
             status, reason = _failure(error, stage)
             return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)

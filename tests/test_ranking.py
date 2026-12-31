@@ -26,6 +26,23 @@ def session(**options):
     ))
 
 
+@pytest.mark.parametrize("payload, accepted", [
+    ("0000803f168b923baebafb35", True), ("0000803f168b923bafbafb35", False),
+    ("57ff7f3f3195c839f0062034", False), ("57ff7f3f3195c839f1062034", True),
+])
+def test_exact_norm_admission(payload, accepted):
+    """Adjacent FP32 tails straddle each decimal limit despite identical rounded norms."""
+    from fractions import Fraction
+
+    vector_bytes = bytes.fromhex(payload)
+    squared = sum(Fraction(x) ** 2 for x in struct.unpack("<3f", vector_bytes))
+    assert (99999**2 <= squared * 100000**2 <= 100001**2) == accepted
+    active = session(spaces=(Space(id="x", dimension=3),))
+    query = Query(observation="q", photo="A", vectors={"x": vector_bytes})
+    result = active.rank(request(query=query, rows={}))
+    assert result.status == ("ok" if accepted else "invalid-input")
+
+
 def test_discovery_only_advertises_explicit_numerical_provider():
     assert package.open_session().describe().operations == ()
     assert hasattr(package, "open_gallery_reference")

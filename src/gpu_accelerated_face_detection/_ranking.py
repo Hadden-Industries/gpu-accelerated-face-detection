@@ -5,12 +5,11 @@ import math
 import struct
 from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Callable, Mapping
-from concurrent.futures import CancelledError
 from types import MappingProxyType
 
 from ._constraints import exclusions
 from ._profile import _identifier
-from ._session import _failure, _gallery_bindings, _resource_kind, _valid_tier, _validate_pairs, _vectors
+from ._session import _failure, _gallery_bindings, _poll, _resource_kind, _valid_tier, _validate_pairs, _vectors
 from .analysis import Description
 from .gallery import (
     Coverage, GalleryRow, Match, PhotoHit, Query, RankFailure, Ranking, RankRequest,
@@ -185,13 +184,8 @@ def _compare(request, vectors, rows, blocked, policy, block_size, check, binding
 def _probe(cancelled):
     """Keep caller cancellation probe exceptions separate from input defects."""
     def check() -> None:
-        if cancelled is None:
-            return
-        try:
-            if cancelled():
-                raise CancelledError
-        except (ValueError, KeyError, TypeError, OverflowError):
-            raise RuntimeError from None
+        if cancelled is not None:
+            _poll(cancelled)
     return check
 
 
