@@ -604,6 +604,59 @@ def test_growing_full_mean_bounds_direct_work(monkeypatch, events):
     assert 0 < max(forward, calls) <= 5 * len(rows)**2
 
 
+@pytest.mark.parametrize("size, perturb", [(40, 0.), (5, 2**-24)])
+def test_equivalent_multi_event_extensions(monkeypatch, size, perturb):
+    from gpu_accelerated_face_detection import _proposals
+
+    # Distinct photos in eight events per owner component. The tiny
+    # coordinate distinguishes components without changing rounded dots.
+    coefficients = [1 - 2**-18] * 8
+    coefficients[-1] -= perturb
+    rows = {key: face(key) for key in ("a", "b")}
+    links = []
+    expected = [("a", "b", 1.)]
+    anchors = coefficients * 2
+    for i in range(1, size + 1):
+        first = f"c{i:02}-0"
+        for event, c in enumerate(coefficients):
+            key = f"c{i:02}-{event}"
+            rows[key] = replace(face(key), burst=str(event),
+                                vectors={"x": struct.pack("<ff", c, i * 2**-80)})
+            if key != first:
+                links.append(owner_pair(first, key))
+        # Each prior component contributes once within each event pair.
+        prior = i - 1
+        means = [math.fsum([a*b] * prior) / prior
+                 for a in coefficients for b in coefficients] if prior else []
+        terms = anchors + means
+        expected.append(("a", first, math.fsum(terms) / len(terms)))
+
+    direct = _proposals._dot
+    calls = 0
+
+    def count(*args):
+        nonlocal calls
+        calls += 1
+        return direct(*args)
+
+    monkeypatch.setattr(_proposals, "_dot", count)
+    sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
+    cutoff = expected[-1][2] if perturb else .8
+    provider = session((("linkage", cutoff),) + THRESHOLDS[1:])
+    result = provider.propose(sample)
+    assert partition(result) == {tuple(rows)}
+    assert [(s.first, s.second, s.score) for s in result.groups[0].scores] == expected
+    assert 0 < calls <= 2 * len(rows)**2
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
+    if perturb:
+        above = session((("linkage", math.nextafter(cutoff, math.inf)),) + THRESHOLDS[1:])
+        # All subsequent joins tie at this cutoff.
+        ids = tuple(rows)
+        assert partition(above.propose(sample)) == {
+            ids[:10], *(ids[start:start + 8] for start in range(10, len(ids), 8)),
+        }
+
+
 @pytest.mark.parametrize("linked, repeated, outlier, shared", [
     (False, False, False, 0), (True, False, False, 0), (True, True, False, 0),
     (False, False, True, 0), (True, False, True, 0),

@@ -191,13 +191,47 @@ def _estimates(batches, means, weights, check):
     return sorted(estimates)
 
 
-def _batch_pair(first, second):
-    """Identify exact observation sets even when endpoints swap.
+class _BatchTokens:
+    """Intern exact multisets of contributing vectors for one discovery.
 
-    Within a request components only grow by disjoint unions, so batches
-    containing a given member and having the same size must be identical.
+    Components grow only by disjoint unions. A member and batch size
+    identify unchanged inputs, even when a core absorbs other events.
+    Different observations can share a numerical token without sharing
+    event identity, exclusions or nominations.
     """
-    return frozenset(((first[0], len(first)), (second[0], len(second))))
+
+    def __init__(self, contributing, check):
+        self.contributing = contributing
+        self.check = check
+        self.batches = {}
+        self.shapes = {}
+
+    def token(self, batch):
+        identity = batch[0], len(batch)
+        if identity not in self.batches:
+            vectors = Counter()
+            for key in batch:
+                self.check()
+                vectors[self.contributing[key]] += 1
+            shape = frozenset(vectors.items())
+            # Raw sums may outlive this shape. Never recycle their tokens.
+            self.batches[identity] = shape, self.shapes.setdefault(shape, object())
+        return self.batches[identity][1]
+
+    def retain(self, bursts):
+        """Keep only the current join's inputs before interning its outputs."""
+        batches, shapes = {}, {}
+        for events in bursts.values():
+            for batch in events.values():
+                self.check()
+                identity = batch[0], len(batch)
+                if identity in self.batches:
+                    shape, token = batches[identity] = self.batches[identity]
+                    shapes[shape] = token
+        self.batches, self.shapes = batches, shapes
+
+    def pair(self, first, second):
+        return frozenset((self.token(first), self.token(second)))
 
 
 class _Extensions:
@@ -209,17 +243,19 @@ class _Extensions:
     dot sums for growing burst pairs. A miss rescans just that pair.
     """
 
-    def __init__(self, observations, score, check):
+    def __init__(self, observations, score, check, batches):
         # Allow both generations of one growing burst against all rivals.
         self.limit = 2 * observations
         self.score = score
         self.check = check
+        self.batches = batches
         self.raw = OrderedDict()
         self.pending = {}
 
-    def begin_join(self, left, right):
+    def begin_join(self, left, right, bursts):
         """Discard unconsumed extensions before either endpoint changes."""
         self.pending.clear()
+        self.batches.retain(bursts)
         self.sizes = {left: len(left.clear), right: len(right.clear)}
 
     def offer(self, merged, other, old, added, bursts, totals, disjoint):
@@ -237,7 +273,7 @@ class _Extensions:
                 self.pending[key] = self.sizes[added], value, bursts[old], bursts[added], merged, other
 
     def _sum(self, first, second):
-        key = _batch_pair(first, second)
+        key = self.batches.pair(first, second)
         if key in self.raw:
             self.raw.move_to_end(key)
             return self.raw[key]
@@ -273,7 +309,9 @@ class _Extensions:
                 prior = old[event]
                 before = self._sum(prior, rival)
                 after = before + self._sum(extra, rival)
-                self.raw[_batch_pair(batch, rival)] = after
+                pair = self.batches.pair(batch, rival)
+                self.raw[pair] = after
+                self.raw.move_to_end(pair)
                 if len(self.raw) > self.limit:
                     self.raw.popitem(last=False)
                 # Both the direct sum and the outer sum round *before*
@@ -409,11 +447,10 @@ class _ReductionKeys:
     each live core once so edge keys never rescan a growing common endpoint.
     """
 
-    def __init__(self, bursts, contributing, check):
+    def __init__(self, bursts, batches, check):
         self.bursts = bursts
-        self.contributing = contributing
+        self.batches = batches
         self.check = check
-        self.event_shapes = {}
         self.events = {}
         self.shapes = {}
         self.tokens = {}
@@ -423,12 +460,8 @@ class _ReductionKeys:
         if core not in self.tokens:
             events = self.events[core] = {}
             for event, batch in self.bursts[core].items():
-                vectors = Counter()
-                for key in batch:
-                    self.check()
-                    vectors[self.contributing[key]] += 1
-                batch_shape = frozenset(vectors.items())
-                events[event] = self.event_shapes.setdefault(batch_shape, len(self.event_shapes))
+                self.check()
+                events[event] = self.batches.token(batch)
             shape = frozenset(Counter(events.values()).items())
             self.tokens[core] = self.shapes.setdefault(shape, len(self.shapes))
         return self.tokens[core]
@@ -595,7 +628,8 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
     bounds = {}
     exact = {}
     totals = {}
-    extensions = _Extensions(len(contributing), score, check)
+    batches = _BatchTokens(contributing, check)
+    extensions = _Extensions(len(contributing), score, check, batches)
     uniform = {}
     for core in cores:
         check()
@@ -625,7 +659,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             contenders.append((left, right, upper))
             floor = max(floor, lower)
         _score_uniform(contenders, floor, uniform, bursts, score, exact, totals, check)
-        keys = _ReductionKeys(bursts, contributing, check)
+        keys = _ReductionKeys(bursts, batches, check)
         best = None
         for bucket, reuse in _score_buckets(contenders, floor, bounds, exact, keys, check):
             scores = {}
@@ -672,7 +706,7 @@ def discover(cores, representatives, rows, vectors, weights, score, cutoff, chec
             uniform.pop(right) and uniform[left]
             and contributing[left.clear[0]] == contributing[right.clear[0]]
         )
-        extensions.begin_join(left, right)
+        extensions.begin_join(left, right, bursts)
         history.append(Evidence(
             first=left.clear[0], second=right.clear[0], score=-best[0], kind="linkage",
         ))
