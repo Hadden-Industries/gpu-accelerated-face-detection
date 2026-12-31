@@ -620,6 +620,27 @@ def test_missing_burst_on_one_original_cannot_seed_a_shared_event():
         assert sample.rows["b2"].burst is None
 
 
+@pytest.mark.parametrize("labels", ["", "S", "T", "ST"])
+def test_missing_local_label_cannot_turn_disagreement_into_an_independent_event(labels):
+    rows = {k: replace(face(k), burst=event) for k, event in zip("abcd", "STST")}
+    rows["x"] = replace(face("B"), burst=None)
+    rows.update({k: replace(face("B", tier="unusable"), burst=k) for k in labels})
+    owner = gallery.Constraints(links=(("a", "b"), ("a", "x"), ("c", "d")))
+    provider = session()
+    result = provider.propose(request(rows, constraints=owner))
+    # Only a wholly unknown original may add a tentative independent event.
+    expected = {("a", "b", "x"), ("c", "d")} if labels else {tuple("abcdx")}
+    assert partition(result) == expected | {(k,) for k in labels}
+    if labels == "ST":
+        assert all(result.review[k] == ("unconfirmed-event",) for k in "abx")
+        # A local label still controls this component despite the bystanders.
+        local = rows | {"x": replace(rows["x"], burst="U")}
+        resolved = provider.propose(request(local, constraints=owner))
+        assert partition(resolved) == {tuple("abcdx"), ("S",), ("T",)}
+        assert resolved.review == {"S": ("unusable",), "T": ("unusable",)}
+    assert provider.propose(request(dict(reversed(rows.items())), constraints=owner)) == result
+
+
 @pytest.mark.parametrize("burst", ["S", None])
 def test_one_original_contributes_one_pair_mean_even_without_a_burst(burst):
     rows = {"b1": replace(face("B"), burst=burst), "b2": replace(face("B", .3), burst=None),
@@ -660,7 +681,51 @@ def test_disputed_photo_holds_anonymous_component_and_cannot_supply_support(mode
     prototypes = {"P": ("a", "b", "c")}
     known_result = provider.propose(request(rows, prototypes=prototypes, constraints=known(prototypes), mode=mode))
     assert known_result.unassigned == ("q",)
-    assert known_result.review["q"] == ("support",)
+    assert known_result.review == {"a": ("unconfirmed-event",), "b": ("unconfirmed-event",),
+                                   "q": ("support",)}
+
+
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+@pytest.mark.parametrize("labels, query_label, held", [
+    ((None, None), None, True), (("S", "T"), "S", True), ((None, "S"), None, False),
+])
+def test_repeat_margin_uses_every_unresolved_prototype(mode, labels, query_label, held):
+    prototypes = {"P": ("b", "a"), "Q": ("c", "d")}
+    rows = {"a": replace(face("B", .1), burst=labels[0]),
+            "b": replace(face("B", .95), burst=labels[1]),
+            "c": face("C", .97), "d": face("D", .96), "q": replace(face("B"), burst=query_label)}
+    hints = tuple(Pair(first="q", second=k, kind="possible-repeat") for k in "ab")
+    sample = request(rows, prototypes=prototypes, constraints=known(prototypes), pairs=hints, mode=mode)
+    provider = session()
+    result = provider.propose(sample)
+    assert membership(result)["P"] == ("a", "b")
+    if held:
+        assert result.unassigned == ("q",)
+        assert result.review["q"] == ("margin", "possible-repeat")
+        assert result.groups[0].exemplars == ("a", "b")
+    else:
+        # A single agreed label resolves both prototypes to one reliable event.
+        assert membership(result)["Q"] == ("c", "d", "q")
+        assert result.groups[0].exemplars == ("a",)
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
+
+
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+def test_confirmed_dispute_flags_only_affected_rows_and_keeps_best_score(mode):
+    rows = {"a": replace(face("B", .1), burst="S"), "b": replace(face("B", .99), burst="T"),
+            "c": face("C", .92), "d": face("D", .91), "q": face("Q"),
+            "x": replace(face("B", tier="unusable"), burst=None), "y": face("B", .8)}
+    prototypes = {"P": ("a", "b", "c", "d"), "R": ("y",)}
+    owner = known(prototypes, links=(("x", "a"),))
+    sample = request(rows, prototypes=prototypes, constraints=owner, mode=mode)
+    provider = session()
+    result = provider.propose(sample)
+    assert membership(result) == {"P": tuple("abcdqx"), "R": ("y",)}
+    evidence, = result.groups[0].scores
+    assert (evidence.first, evidence.second, evidence.score) == ("q", "b", pytest.approx(.99))
+    assert result.review == {"a": ("unconfirmed-event",), "b": ("unconfirmed-event",),
+                             "x": ("unconfirmed-event", "unusable")}
+    assert provider.propose(replace(sample, rows=dict(reversed(rows.items())))) == result
 
 
 def test_disputed_prototype_still_competes_without_erasing_another_person():

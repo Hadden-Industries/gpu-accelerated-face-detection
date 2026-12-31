@@ -134,8 +134,11 @@ class ProposeRequest:
     Prototypes select clear, complete owner-confirmed observations by person.
     Supply a nonempty tuple for each represented person. A person omitted
     from prototypes is preserved without attracting any new assignments.
-    Only the least ID per reliable burst represents that person. Unknown
-    burst IDs may affect similarity, never the independent support count.
+    Only the least ID per reliable burst represents that person. Every
+    unresolved prototype competes on similarity without adding support.
+    A missing local label inherits consensus or dispute from the original.
+    A dispute holds an anonymous component. For confirmed people it flags
+    only the affected observations for event review.
     Incremental rows include the additions and applicable established evidence.
     Only reconcile discovers anonymous groups among unmatched clear rows.
     """

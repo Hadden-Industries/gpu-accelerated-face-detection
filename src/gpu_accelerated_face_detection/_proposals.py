@@ -23,7 +23,7 @@ class _Core:
     blocked: set
     members: list[str] = field(default_factory=list)
     photos: set[str] = field(default_factory=set)
-    disputed_photos: set[str] = field(default_factory=set)
+    disputed_event: bool = False
     repeat_candidates: set[str] = field(default_factory=set)
     clear: list[str] = field(default_factory=list)
     weak: list[str] = field(default_factory=list)
@@ -57,21 +57,21 @@ class _Core:
         other.scores.clear()
 
 
-def _representatives(keys, rows, check, disputed_photos=()):
-    """Choose one ID per event, retaining disputed confirmed rivals for scoring only."""
+def _representatives(keys, rows, check, *, confirmed=False):
+    """Keep all unresolved confirmed rivals but only one anonymous example per original."""
     selected = {}
     for key in sorted(keys):
         check()
-        unit = key if rows[key].photo in disputed_photos else event(key, rows)
+        unit = key if confirmed and rows[key].burst is None else event(key, rows)
         selected.setdefault(unit, key)
     return tuple(selected.values())
 
 
-def _resolve_events(rows, roots, cores, check):
+def _resolve_events(rows, roots, cores, review, check):
     """Resolve detached rows before nomination, prototype selection and linkage.
 
-    A photo-wide consensus can fill missing labels. A bystander's conflicting
-    label cannot overrule the evidence within an owner component.
+    Prefer local evidence. Without it, inherit photo-wide consensus or
+    dispute so conflicting bystanders cannot create a new tentative event.
     """
     originals, components = {}, {}
     for key, row in rows.items():
@@ -82,14 +82,17 @@ def _resolve_events(rows, roots, cores, check):
     for key, row in rows.items():
         check()
         root = roots[key]
-        labels = components.get((root, row.photo))
-        if labels and len(labels) > 1:
-            cores[root].disputed_photos.add(row.photo)
+        labels = components.get((root, row.photo), originals.get(row.photo, ()))
+        if len(labels) > 1:
+            core = cores[root]
+            if core.person is None:
+                core.disputed_event = True
+            else:
+                # Owner membership stands. Only this original needs event review.
+                review.setdefault(key, set()).add("unconfirmed-event")
             rows[key] = replace(row, burst=None)
-        elif row.burst is None:
-            labels = labels or originals.get(row.photo, ())
-            if len(labels) == 1:
-                rows[key] = replace(row, burst=next(iter(labels)))
+        elif labels and row.burst is None:
+            rows[key] = replace(row, burst=next(iter(labels)))
 
 
 def _snapshot(request, dimensions, weights, check):
@@ -117,7 +120,7 @@ def _snapshot(request, dimensions, weights, check):
         vectors[key] = {branch: _decode(row.vectors[branch]) for branch, _ in weights}
         (core.clear if row.tier == "clear" else core.weak).append(key)
 
-    _resolve_events(rows, roots, cores, check)
+    _resolve_events(rows, roots, cores, review, check)
     hints = Counter()
     for pair in request.pairs:
         check()
@@ -165,7 +168,7 @@ def _snapshot(request, dimensions, weights, check):
                 raise ValueError
             unique.add(key)
         target = known[person]
-        target.exemplars = _representatives(keys, rows, check, target.disputed_photos)
+        target.exemplars = _representatives(keys, rows, check, confirmed=True)
     if len(seen) != expected:
         raise ValueError
     return rows, vectors, review, known, [c for c in cores.values() if c.person is None]
@@ -191,7 +194,7 @@ def _winner(query, core, known, rows, score, limits, check):
             if best is None or value > best[0]:
                 best = value, key
             if value >= limits["attachment"] and rows[key].burst is not None:
-                # Disputed exemplars compete on score but have no reliable burst.
+                # Unresolved exemplars compete on score but supply no support.
                 events.add(rows[key].photo)
         top.append((-best[0], person, best[1], len(events)))
         top.sort()
@@ -228,7 +231,7 @@ def _assign(anonymous, known, rows, score, limits, check, review):
     pending, novel, retained = [], [], []
     for core in anonymous:
         check()
-        if core.disputed_photos:
+        if core.disputed_event:
             retained.append(core)
             for key in core.members:
                 check()
