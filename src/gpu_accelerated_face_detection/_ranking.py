@@ -90,11 +90,19 @@ def _decode(payload: bytes) -> tuple[float, ...]:
     return struct.unpack(f"<{len(payload) // 4}f", payload)
 
 
-def _dot(left, right, weights):
+def _dot(left, right, weights, observed=None):
     """Score ordered decoded branches without renormalizing either operand."""
-    score = math.fsum(
-        weight * math.sumprod(left[key], right[key]) for key, weight in weights
-    )
+    terms = []
+    for key, weight in weights:
+        reference = math.sumprod(left[key], right[key])
+        if observed is not None:
+            # Eight FP32 steps at unit magnitude. Check before weighting so
+            # even a zero weight cannot conceal a missing or defective product.
+            value = observed[key]
+            if not math.isfinite(value) or abs(value - reference) > 2**-20:
+                raise ValueError
+        terms.append(weight * reference)
+    score = math.fsum(terms)
     if not math.isfinite(score):
         raise ValueError
     return score
@@ -102,13 +110,24 @@ def _dot(left, right, weights):
 
 def _score_block(candidates, start, stop, branches, check):
     """FP32 products fit binary64. Sum weighted branch dots without renormalizing."""
+    query, weights, products = branches
+
+    def decoded():
+        for index in range(start, stop):
+            check()
+            vectors = candidates[index][1].vectors
+            yield {key: _decode(vectors[key]) for key, _ in weights}
+
+    if products is None:
+        return [_dot(query, row, weights) for row in decoded()]
+    rows = list(decoded())
+    columns = {
+        key: products(query[key], [row[key] for row in rows], check) for key, _ in weights
+    }
     scores = []
-    for index in range(start, stop):
+    for index, row in enumerate(rows):
         check()
-        vectors = candidates[index][1].vectors
-        query, weights = branches
-        score = _dot(query, {key: _decode(vectors[key]) for key, _ in weights}, weights)
-        scores.append(score)
+        scores.append(_dot(query, row, weights, {key: column[index] for key, column in columns.items()}))
     return scores
 
 
@@ -132,9 +151,9 @@ def _page(best, passing, request, check):
     return tuple(hits)
 
 
-def _compare(request, vectors, rows, blocked, policy, block_size, check, bindings):
+def _compare(request, vectors, rows, blocked, policy, block_size, check, bindings, products):
     """Apply the optional inclusive policy cutoff to individual face scores."""
-    branches = ({key: _decode(vectors[key]) for key, _ in policy.weights}, policy.weights)
+    branches = ({key: _decode(vectors[key]) for key, _ in policy.weights}, policy.weights, products)
     cutoff = dict(policy.thresholds).get("cutoff", -math.inf)
     candidates = []
     ineligible = {}
@@ -202,7 +221,7 @@ def _probe(cancelled):
 
 def rank(
     request: RankRequest, description: Description, dimensions: dict[str, int],
-    block_size: int, cancelled: Callable[[], bool] | None,
+    block_size: int, cancelled: Callable[[], bool] | None, products=None,
 ) -> Ranking | RankFailure:
     """Check all caller data before scoring. Never publish partial results."""
     bindings = _gallery_bindings(request, description, RankRequest, RankFailure)
@@ -225,7 +244,7 @@ def rank(
             return RankFailure(**bindings, status="invalid-input", reason="invalid-gallery")
         if any(space not in vectors for space, _ in policy.weights):
             return RankFailure(**bindings, status="unavailable", reason="missing-query-branch")
-        result = _compare(request, vectors, rows, blocked, policy, block_size, check, bindings)
+        result = _compare(request, vectors, rows, blocked, policy, block_size, check, bindings, products)
         check()
         return result
     except (Exception, AsyncCancelledError) as error:

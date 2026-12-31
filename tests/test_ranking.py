@@ -9,7 +9,9 @@ import sys
 import weakref
 from asyncio import CancelledError as AsyncCancelledError
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,6 +91,156 @@ def request(**changes):
             "q": row("A", 1), "c1": row("C", .92), "b1": row("B", .94),
         },
     ) | changes))
+
+
+def cuda_session(**options):
+    return package.open_gallery_cuda(**(
+        dict(profile="f", spaces=SPACES, policy=POLICY) | options
+    ))
+
+
+def test_cuda_requires_explicit_runtime_and_validates_bindings_first(monkeypatch):
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert hasattr(package, "open_gallery_cuda")
+    active = cuda_session()
+    assert "torch" not in sys.modules
+    assert active.describe().operations == active.describe().providers == ()
+    assert active.rank(request(rows=None)).reason == "rank-unavailable"
+    assert active.rank(request(policy="other", rows=None)).reason == "request-binding"
+    assert active.rank(request(profile="other", rows=None)).reason == "request-binding"
+    for settings in (dict(device_index=True), dict(device_index=-1), dict(block_size=0)):
+        with pytest.raises(ValueError):
+            cuda_session(**settings)
+
+
+@pytest.fixture
+def torch_stub(monkeypatch):
+    """Emulate just the device boundary. Keep gallery and parity decisions real."""
+    class Tensor:
+        def __init__(self, data, *, dtype, device):
+            self.data, self.dtype, self.device = data, dtype, device
+            self.shape = (len(data), len(data[0]))
+
+        def tolist(self):
+            return self.data
+
+    def mm(left, right):
+        assert left.dtype == right.dtype == "float32"
+        assert left.device == right.device == ("cuda", 0)
+        runtime.widths.append(len(left.data))
+        if len(left.data) > runtime.capacity:
+            raise runtime.OutOfMemoryError("private")
+        values = [[sum(x * y for x, (y,) in zip(row, right.data, strict=True)) + runtime.error]
+                  for row in left.data]
+        result = Tensor(values, dtype=left.dtype, device=left.device)
+        if runtime.damage:
+            runtime.damage(result)
+        return result
+
+    def autocast(device_type, *, enabled):
+        assert device_type == "cuda" and enabled is False
+        return nullcontext()
+
+    runtime = SimpleNamespace(
+        __version__="2.16.0+cu132", version=SimpleNamespace(cuda="13.2"),
+        cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 1),
+        backends=SimpleNamespace(cuda=SimpleNamespace(matmul=SimpleNamespace(fp32_precision="ieee"))),
+        device=lambda kind, index: (kind, index), float32="float32", tensor=Tensor,
+        mm=mm, autocast=autocast, OutOfMemoryError=type("OOM", (RuntimeError,), {}),
+        widths=[], capacity=256, damage=None, error=0.0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", runtime)
+    monkeypatch.delenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", raising=False)
+    monkeypatch.delenv("NVIDIA_TF32_OVERRIDE", raising=False)
+    return runtime
+
+
+def test_cuda_probe_and_dispatch_fail_closed(torch_stub):
+    assert not cuda_session(device_index=1).describe().operations
+    active = cuda_session()
+    assert active.describe().operations == ("rank",)
+    assert active.describe().providers == ("torch-cuda:0-float32", "cpu-float64")
+    assert torch_stub.widths
+    torch_stub.backends.cuda.matmul.fp32_precision = "tf32"
+    assert not cuda_session().describe().operations
+    assert active.rank(request()).status == "failed"
+    assert torch_stub.backends.cuda.matmul.fp32_precision == "tf32"
+    torch_stub.backends.cuda.matmul.fp32_precision = "ieee"
+    torch_stub.error = .1
+    assert not cuda_session().describe().operations
+    torch_stub.error = 0
+    torch_stub.version.cuda = "13.1"
+    assert not cuda_session().describe().operations
+    torch_stub.version.cuda = "13.2"
+    torch_stub.__version__ = "other"
+    assert not cuda_session().describe().operations
+
+
+@pytest.mark.parametrize("flag", ["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "NVIDIA_TF32_OVERRIDE"])
+def test_cuda_refuses_forced_tf32_before_matrix_product(torch_stub, monkeypatch, flag):
+    active = cuda_session()
+    torch_stub.widths.clear()
+    monkeypatch.setenv(flag, "1")
+    assert not cuda_session().describe().operations
+    assert active.rank(request()).reason == "rank-failed"
+    assert not torch_stub.widths
+
+
+def test_cuda_checks_each_weighted_branch_even_when_deviations_cancel(torch_stub):
+    policy = replace(POLICY, weights=(("x", .5), ("y", .5)))
+    active = cuda_session(spaces=SPACES + (Space(id="y", dimension=2),), policy=policy)
+    sample = request(
+        query=replace(request().query, vectors={"x": vector(1), "y": vector(1)}),
+        rows={"f": replace(row("B", 1), vectors={"x": vector(.5), "y": vector(0)})},
+    )
+    assert active.rank(sample).hits[0].score == .25
+    torch_stub.widths.clear()
+    torch_stub.error = 2**-18
+    torch_stub.damage = lambda _: setattr(torch_stub, "error", -torch_stub.error)
+    assert active.rank(sample).reason == "rank-failed"
+    assert torch_stub.widths == [1, 1]
+
+
+def test_cuda_scans_only_eligible_rows_and_publishes_reference_scores(torch_stub):
+    policy = replace(POLICY, thresholds=(("cutoff", .5),))
+    sample = request(rows={
+        "self": row("A", 1), "excluded": row("B", 1), "other": row("B", .5),
+        "tie": row("C", .5), "below": row("D", 0), "reflection": row("C", .5),
+    }, constraints=Constraints(separations=(ObservationPair(first="q", second="excluded"),)))
+    active = cuda_session(policy=policy)
+    torch_stub.widths.clear()
+    torch_stub.error = -2**-21
+    torch_stub.capacity = 1
+    result = active.rank(sample)
+    assert torch_stub.widths == [4, 2, 1, 1, 1, 1]
+    assert result == session(policy=policy).rank(sample)
+    assert [(h.photo, h.score) for h in result.hits] == [("B", .5), ("C", .5)]
+    torch_stub.capacity = 0
+    assert active.rank(sample).reason == "rank-memory"
+
+
+@pytest.mark.parametrize("damage", [
+    lambda t: setattr(t, "device", "cpu"), lambda t: setattr(t, "dtype", "float16"),
+    lambda t: setattr(t, "shape", (1,)), lambda t: t.data[0].__setitem__(0, math.nan),
+    lambda t: t.data[0].__setitem__(0, 1 + 2**-19),
+])
+def test_cuda_checks_even_zero_weight_branches(torch_stub, damage):
+    policy = replace(POLICY, weights=(("x", 1.), ("y", 0.)))
+    active = cuda_session(spaces=SPACES + (Space(id="y", dimension=2),), policy=policy)
+    vectors = {"x": vector(.5), "y": vector(1)}
+    sample = request(query=replace(request().query, vectors=vectors),
+                     rows={"f": replace(row("B", 1), vectors=vectors)})
+    torch_stub.widths.clear()
+    torch_stub.damage = lambda t: damage(t) if len(torch_stub.widths) == 2 else None
+    assert active.rank(sample).reason == "rank-failed"
+    assert torch_stub.widths == [1, 1]
+
+
+def test_cuda_cancellation_after_dispatch_discards_block(torch_stub):
+    active = cuda_session(block_size=2, cancelled=lambda: bool(torch_stub.widths))
+    torch_stub.widths.clear()
+    assert active.rank(request()).status == "cancelled"
+    assert torch_stub.widths == [2]
 
 
 @pytest.mark.parametrize("operation", ["analyze", "reembed"])
