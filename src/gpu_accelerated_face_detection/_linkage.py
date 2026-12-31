@@ -9,10 +9,10 @@ from ._ranking import _dot
 from .gallery import Evidence
 
 
-def _event(key, rows):
-    """Keep unknown events distinct for tentative support."""
-    burst = rows[key].burst
-    return burst, None if burst else key
+def event(key, rows):
+    """Use one tentative event per original when its burst is unknown."""
+    row = rows[key]
+    return row.burst, None if row.burst else row.photo
 
 
 def _slots(cores, rows, contributing, check):
@@ -83,12 +83,12 @@ def _nominate(representatives, rows, bursts, contributing, score, check):
                 continue
             choice = None
             for first in representatives[source]:
-                shared = _event(first, rows) in bursts[target]
+                shared = event(first, rows) in bursts[target]
                 for second in representatives[target]:
                     check()
                     # The pair must survive dropping shared events from
                     # at least one side, even for two different bursts.
-                    if shared and _event(second, rows) in bursts[source]:
+                    if shared and event(second, rows) in bursts[source]:
                         continue
                     candidate = (-score(first, second), second, first)
                     if choice is None or candidate < choice:
@@ -112,11 +112,11 @@ def _edge(left, right):
 
 
 def _bursts(keys, rows, check):
-    """Partition a clear core, treating unknowns as tentative individual units."""
+    """Keep every clear comparison within its candidate's event."""
     bursts = {}
     for key in keys:
         check()
-        bursts.setdefault(_event(key, rows), []).append(key)
+        bursts.setdefault(event(key, rows), []).append(key)
     return bursts
 
 

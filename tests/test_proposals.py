@@ -578,6 +578,77 @@ def test_linkage_equal_burst_pair_mass_even_when_repeated():
         assert evidence.kind == "linkage" and evidence.score == pytest.approx(.76)
 
 
+def test_missing_burst_on_one_original_cannot_seed_a_shared_event():
+    rows = {"b1": replace(face("B"), burst="S"), "b2": replace(face("B"), burst=None),
+            "q": replace(face("Q"), burst="S")}
+    owner = gallery.Constraints(links=(("b1", "b2"),))
+    provider = session()
+    expected = provider.propose(request(rows | {"b2": rows["b1"]}, constraints=owner))
+    assert partition(expected) == {("b1", "b2"), ("q",)}
+    for order in permutations(rows.items()):
+        sample = request(dict(order), constraints=owner)
+        assert provider.propose(sample) == expected
+        assert sample.rows["b2"].burst is None
+
+
+@pytest.mark.parametrize("burst", ["S", None])
+def test_one_original_contributes_one_pair_mean_even_without_a_burst(burst):
+    rows = {"b1": replace(face("B"), burst=burst), "b2": replace(face("B", .3), burst=None),
+            "c": face("C"), "q": face("Q")}
+    owner = gallery.Constraints(links=(("b1", "b2"), ("b2", "c")))
+    provider = session()
+    for order in permutations(rows.items()):
+        result = provider.propose(request(dict(order), constraints=owner))
+        assert partition(result) == {("b1", "b2", "c", "q")}
+        group, = result.groups
+        assert group.exemplars == ("b1", "c", "q")
+        evidence, = group.scores
+        assert evidence.score == pytest.approx(.825)
+        assert set(result.review) == ({"b1", "b2"} if burst is None else set())
+
+
+def test_photo_label_informs_only_supplied_prototypes_without_linking_people():
+    rows = {"b": replace(face("B"), burst=None), "other": replace(face("B", -1), burst="S"),
+            "c": face("C"), "q": face("Q")}
+    prototypes = {"P": ("b", "c")}
+    sample = request(rows, prototypes=prototypes, constraints=known(prototypes))
+    result = session().propose(sample)
+    assert membership(result) == {"P": ("b", "c", "q")}
+    assert result.groups[0].exemplars == ("b", "c")
+    assert result.unassigned == ("other",)
+    assert rows["b"].burst is None
+
+
+@pytest.mark.parametrize("mode", ["incremental", "reconcile"])
+def test_disputed_photo_holds_anonymous_component_and_cannot_supply_support(mode):
+    rows = {"a": face("B"), "b": replace(face("B"), burst="S"), "c": face("C"), "q": face("Q")}
+    provider = session()
+    owner = gallery.Constraints(links=(("a", "b"), ("b", "c")))
+    held = provider.propose(request(rows, constraints=owner, mode=mode))
+    assert partition(held) == {("a", "b", "c"), ("q",)}
+    for key in "abc":
+        assert "unconfirmed-event" in held.review[key]
+    prototypes = {"P": ("a", "b", "c")}
+    known_result = provider.propose(request(rows, prototypes=prototypes, constraints=known(prototypes), mode=mode))
+    assert known_result.unassigned == ("q",)
+    assert known_result.review["q"] == ("support",)
+
+
+def test_disputed_prototype_still_competes_without_erasing_another_person():
+    rows = {"a": face("B", .1), "b": replace(face("B", .95), burst="S"),
+            "d": replace(face("B", .97), burst="D"), "e": face("E", .96), "q": face("Q")}
+    prototypes = {"P": ("a", "b"), "Q": ("d", "e")}
+    provider = session()
+    for order in (rows, dict(reversed(rows.items()))):
+        sample = request(order, prototypes=prototypes, constraints=known(prototypes))
+        held = provider.propose(sample)
+        assert held.unassigned == ("q",) and held.review["q"] == ("margin",)
+        corrected = provider.propose(replace(sample, constraints=known(
+            prototypes, rejections=(("q", "P"),),
+        )))
+        assert membership(corrected)["Q"] == ("d", "e", "q")
+
+
 def test_c3_replay_and_correct_without_stale_or_weak_bridge():
     rows = {f"b{i}": replace(row, photo="B", burst="B")
             for i, row in enumerate(angles(0, 2, 4).values(), 1)}
