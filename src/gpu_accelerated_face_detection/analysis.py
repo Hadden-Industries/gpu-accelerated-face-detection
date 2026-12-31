@@ -2,7 +2,10 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal, Protocol, final
+from typing import TYPE_CHECKING, Final, Literal, Protocol, final
+
+if TYPE_CHECKING:
+    from .gallery import RankFailure, Ranking, RankRequest
 
 
 # Absolute error on the decoded L2 norm allows FP32 normalization roundoff.
@@ -196,7 +199,7 @@ class Observation:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Pair:
-    """Revisable hint for two different local keys in this photo."""
+    """Revisable hint for two same-photo keys, local on analysis and durable in a gallery."""
 
     first: str = field(repr=False)
     second: str = field(repr=False)
@@ -229,4 +232,8 @@ class Session(Protocol):
 
     def reembed(self, request: ReembedRequest) -> Reembedding | AnalysisFailure:
         """Return ID-keyed evidence without redetecting, or a bounded failure."""
+        ...
+
+    def rank(self, request: RankRequest) -> Ranking | RankFailure:
+        """Rank distinct originals for one selected observation."""
         ...

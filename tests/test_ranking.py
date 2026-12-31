@@ -1,0 +1,404 @@
+"""Independent face-compute/1 gallery fixtures with no models or image data."""
+
+import math
+import struct
+from dataclasses import replace
+
+import pytest
+
+import gpu_accelerated_face_detection as package
+from gpu_accelerated_face_detection.analysis import AnalyzeRequest, Pair, Policy, Space
+from gpu_accelerated_face_detection.gallery import (
+    Constraints, Coverage, GalleryRow, Query, RankFailure, Ranking, RankRequest,
+)
+
+
+SPACES = (Space(id="x", dimension=2),)
+POLICY = Policy(id="p", weights=(("x", 1.0),), thresholds=())
+
+
+def session(**options):
+    return package.open_gallery_reference(**(
+        dict(profile="f", spaces=SPACES, policy=POLICY) | options
+    ))
+
+
+def test_discovery_only_advertises_explicit_numerical_provider():
+    assert package.open_session().describe().operations == ()
+    assert hasattr(package, "open_gallery_reference")
+    active = session()
+    manifest = active.describe()
+    assert manifest.operations == ("rank",)
+    assert manifest.providers == ("cpu-float64",)
+    assert (manifest.spaces, manifest.policy, manifest.profile) == (SPACES, POLICY, "f")
+    assert manifest.weights == ()
+    assert manifest.preprocessing is manifest.detector is manifest.reference is None
+    assert active.analyze(AnalyzeRequest(
+        token="t", profile="f", photo="A", width=1, height=1, rgb=b"rgb",
+    )).status == "unavailable"
+    for option in (
+        {"profile": " "}, {"block_size": 0}, {"block_size": True},
+        {"spaces": SPACES * 2}, {"spaces": list(SPACES)},
+        {"policy": replace(POLICY, weights=(("x", 0.9),))},
+        {"policy": replace(POLICY, weights=(("x", 0.5), ("x", 0.5)))},
+        {"policy": replace(POLICY, thresholds=(("cutoff", math.inf),))},
+    ):
+        with pytest.raises(ValueError):
+            session(**option)
+
+
+def vector(s):
+    return struct.pack("<ff", s, math.sqrt(1 - s * s))
+
+
+def row(photo, score):
+    return GalleryRow(photo=photo, tier="clear", vectors={"x": vector(score)})
+
+
+def request(**changes):
+    return RankRequest(**(dict(
+        token="t", profile="f", revision="r1", policy="p", limit=3,
+        query=Query(observation="q", photo="A", vectors={"x": vector(1)}),
+        rows={
+            "a2": row("A", .99), "b2": row("B", .93), "d1": row("D", .91),
+            "q": row("A", 1), "c1": row("C", .92), "b1": row("B", .94),
+        },
+    ) | changes))
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 6])
+def test_c2_and_worked_example(width):
+    active = session(block_size=width)
+    sample = request()
+    assert package.open_session().rank(sample).status == "unavailable"
+    result = active.rank(sample)
+    assert isinstance(result, Ranking)
+    assert (result.token, result.profile, result.revision, result.operation) == ("t", "f", "r1", "rank")
+    assert result.coverage == Coverage(total=6, excluded=2, ineligible=0, scored=4, passing=4, photos=3)
+    assert [hit.photo for hit in result.hits] == ["B", "C", "D"]
+    assert [hit.score for hit in result.hits] == pytest.approx([.94, .92, .91])
+    assert [[m.observation for m in hit.matches] for hit in result.hits] == [["b1", "b2"], ["c1"], ["d1"]]
+    assert [m.score for m in result.hits[0].matches] == pytest.approx([.94, .93])
+
+    # The query need not be included in the filter. Two reflections on A
+    # should never crowd C out of a three-original page.
+    worked = request(
+        query=replace(sample.query, photo="Z"),
+        rows={"a1": row("A", .94), "a2": row("A", .93), "b": row("B", .92), "c": row("C", .91)},
+    )
+    assert [hit.photo for hit in active.rank(worked).hits] == ["A", "B", "C"]
+
+
+@pytest.mark.parametrize(("removed", "photos", "first"), [
+    (("b1",), ["B", "C", "D"], .93),
+    (("b1", "b2"), ["C", "D"], .92),
+    (("b1", "b2", "c1", "d1"), [], None),
+])
+def test_face_exclusions_before_reduction(removed, photos, first):
+    decisions = Constraints(separations=tuple(("q", obs) for obs in removed))
+    hints = (Pair(first="b1", second="b2", kind="possible-repeat"),)
+    result = session().rank(request(constraints=decisions, pairs=hints))
+    assert result.status == "ok"
+    assert [hit.photo for hit in result.hits] == photos
+    assert result.coverage.excluded == 2 + len(removed)
+    if first is not None:
+        assert result.hits[0].score == pytest.approx(first)
+        expected = ["b2", "c1", "d1"] if photos[0] == "B" else ["c1", "d1"]
+        assert [m.observation for hit in result.hits for m in hit.matches] == expected
+
+
+def test_separations_and_person_rejections_are_symmetric_across_positive_components():
+    # q and b1 both connect through other observations. c1 is separated
+    # from b2 only, so composing the two negatives would wrongly hide C.
+    common = dict(
+        links=(("q", "a2"), ("b1", "b2")),
+        separations=(("c1", "b2"),),
+    )
+    for constraints in (
+        Constraints(links=common["links"], separations=(("b2", "a2"), ("c1", "b2"))),
+        Constraints(**common, memberships=(("a2", "P"),), rejections=(("b2", "P"),)),
+        Constraints(**common, memberships=(("b2", "P"),), rejections=(("a2", "P"),)),
+        Constraints(memberships=(("q", "P"), ("a2", "P"), ("b1", "Q"), ("b2", "Q")),
+                    separations=(("a2", "b2"),)),
+    ):
+        result = session().rank(request(
+            constraints=constraints, pairs=(Pair(first="b1", second="b2", kind="distinct"),),
+        ))
+        assert [hit.photo for hit in result.hits] == ["C", "D"]
+
+
+@pytest.mark.parametrize("constraints", [
+    Constraints(links=(("a2", "q"),), separations=(("q", "a2"),)),
+    Constraints(links=(("b1", "b2"),), memberships=(("b1", "P"),), rejections=(("b2", "P"),)),
+    Constraints(links=(("a2", "q"),), memberships=(("a2", "P"), ("q", "Q"))),
+    Constraints(separations=(("b1", "b2"), ("b2", "b1"))),
+    Constraints(memberships=(("missing", "P"),)),
+    Constraints(links=(("b2", "missing"),)),
+    Constraints(rejections=(("q", " "),)),
+])
+def test_bad_decisions_are_atomic(constraints):
+    active = session()
+    assert active.rank(request(constraints=constraints)).status == "invalid-input"
+    assert active.rank(request()).coverage.photos == 3
+
+
+def test_pressure_retries_same_block_without_losing_or_duplicating_evidence(monkeypatch):
+    from gpu_accelerated_face_detection import _ranking
+
+    actual = _ranking._score_block
+    attempts = []
+    capacity = 1
+
+    def constrained(candidates, start, stop, branches, check):
+        # Fail after computing a real block but before publishing its scores.
+        attempts.append((start, stop))
+        scores = actual(candidates, start, stop, branches, check)
+        if stop - start > capacity:
+            raise MemoryError("private")
+        return scores
+
+    monkeypatch.setattr(_ranking, "_score_block", constrained)
+    active = session(block_size=8)
+    result = active.rank(request())
+    assert result.status == "ok"
+    assert attempts == [(0, 4), (0, 2), (0, 1), (1, 2), (2, 3), (3, 4)]
+    assert result.coverage.scored == result.coverage.passing == 4
+    assert [m.observation for h in result.hits for m in h.matches] == ["b1", "b2", "c1", "d1"]
+    capacity = 0
+    failed = active.rank(request())
+    assert failed.status == "resource-limit" and not hasattr(failed, "hits")
+    assert "private" not in repr(failed)
+    del active
+    capacity = 4
+    assert session().rank(request()) == result
+
+
+def test_weighted_sum_preserves_small_terms_at_cancellation_boundary():
+    spaces = tuple(Space(id=name, dimension=2) for name in "xyz")
+    policy = Policy(id="p", weights=(("x", .25), ("y", .5), ("z", .25)), thresholds=())
+    query = Query(observation="q", photo="A", vectors={name: vector(1) for name in "xyz"})
+    # +1/4 + 2**-60 - 1/4 vanishes under naive left-to-right accumulation.
+    payloads = {"x": vector(1), "y": vector(2**-59), "z": vector(-1)}
+    result = session(spaces=spaces, policy=policy).rank(request(
+        query=query, rows={"b": GalleryRow(photo="B", tier="weak", vectors=payloads)},
+    ))
+    assert result.hits[0].score == 2**-60
+
+
+def test_stable_ties_after_reduction_and_revision_replay():
+    active = session(block_size=2)
+    rows = {"e": row("E", .91), "b3": row("B", .94), **request().rows}
+    original = request(rows=rows, offset=1)
+    first = active.rank(original)
+    assert [h.photo for h in first.hits] == ["C", "D", "E"]
+    assert first.coverage.photos == 4
+    top = active.rank(replace(original, offset=0, limit=1))
+    assert [m.observation for m in top.hits[0].matches] == ["b1", "b3", "b2"]
+    changed = active.rank(request(rows=rows | {"d1": row("D", .97)}, revision="r2"))
+    assert [h.photo for h in changed.hits] == ["D", "B", "C"]
+    assert changed.revision == "r2"
+    assert active.rank(original) == first
+    assert active.rank(request(rows=rows, offset=4)).hits == ()
+
+
+def test_false_fp32_tie_is_resolved_before_top_k_and_cutoff():
+    q = struct.pack("<ff", .800000011920929, .6000000238418579)
+    b = struct.pack("<ff", .6000000238418579, .800000011920929)
+    z = struct.pack("<ff", .6000000834465027, .7999999523162842)
+    sample = request(
+        query=Query(observation="q", photo="A", vectors={"x": q}),
+        rows={"b": GalleryRow(photo="B", tier="weak", vectors={"x": b}),
+              "z": GalleryRow(photo="Z", tier="weak", vectors={"x": z})},
+    )
+    scores = [.9600000643730162, .960000052452088]
+    assert struct.pack("<f", scores[0]) == struct.pack("<f", scores[1])
+    assert [h.score for h in session().rank(sample).hits] == scores
+    assert session().rank(replace(sample, limit=1)).hits[0].photo == "Z"
+    for cutoff in (.96000006, scores[0]):
+        policy = replace(POLICY, thresholds=(("cutoff", cutoff), ("other", 1.0)))
+        result = session(policy=policy).rank(sample)
+        assert [h.photo for h in result.hits] == ["Z"]
+        assert result.coverage.scored == 2 and result.coverage.passing == 1
+
+
+@pytest.mark.parametrize("weights", [(.75, .25), (1., 0.)])
+def test_fusion_and_missing_branches(weights):
+    spaces = SPACES + (Space(id="y", dimension=2),)
+    policy = replace(POLICY, weights=(("x", weights[0]), ("y", weights[1])))
+    active = session(spaces=spaces, policy=policy)
+    query = Query(observation="q", photo="A", vectors={"x": vector(1), "y": vector(1)})
+    b = GalleryRow(photo="B", tier="weak", vectors={"x": vector(.8), "y": vector(.4)})
+    rows = {"b": b, "m": row("C", .9), "u": replace(b, tier="uncertain"),
+            "i": replace(b, tier="unusable")}
+    result = active.rank(request(query=query, rows=rows))
+    assert result.coverage == Coverage(total=4, excluded=0, ineligible=3, scored=1, passing=1, photos=1)
+    assert result.ineligible == {"m": "missing-branch", "u": "uncertain", "i": "unusable"}
+    assert result.hits[0].score == pytest.approx(.7 if weights[1] else .8)
+    with pytest.raises(TypeError):
+        result.ineligible["m"] = "unusable"
+    refused = active.rank(request(rows=rows))
+    assert refused.status == "unavailable" and not hasattr(refused, "hits")
+
+
+class Repeated(dict):
+    """Expose duplicate IDs through iteration before conversion can erase them."""
+
+    def __iter__(self):
+        yield from super().__iter__()
+        yield from super().__iter__()
+
+
+@pytest.mark.parametrize("changes", [
+    {"token": True}, {"revision": "  "}, {"profile": "other"}, {"policy": "other"},
+    {"limit": False}, {"limit": 0}, {"offset": -1}, {"offset": True},
+    {"rows": Repeated(request().rows)}, {"rows": {" ": row("A", .2)}},
+    {"rows": {"b": replace(row("B", .5), tier="invalid")}},
+    {"rows": {"b": replace(row("B", .5), burst=False)}},
+    {"rows": {"q": row("B", 1)}}, {"rows": {"q": row("A", .9)}},
+    {"query": replace(request().query, vectors={"x": b"bad"})},
+    {"pairs": (Pair(first="b1", second="c1", kind="distinct"),)},
+    {"pairs": (Pair(first="b1", second="missing", kind="unknown"),)},
+    {"pairs": (Pair(first="b1", second="b2", kind="distinct"),
+               Pair(first="b2", second="b1", kind="possible-repeat"))},
+])
+def test_invalid_requests_refuse_atomically(changes):
+    result = session().rank(request(**changes))
+    assert isinstance(result, RankFailure)
+    assert result.status == "invalid-input"
+
+
+@pytest.mark.parametrize("payloads", [
+    {"x": b"private"}, {"x": struct.pack("<ff", math.nan, 0)},
+    {"x": struct.pack("<ff", math.inf, 0)}, {"x": struct.pack(">ff", 1, 0)},
+    {"x": struct.pack("<ff", .99998, 0)}, {"x": bytearray(vector(1))},
+    {"other": vector(1)}, Repeated(x=vector(1)),
+])
+def test_even_excluded_rows_must_have_valid_supplied_vectors(payloads):
+    for key in ("a2", "b1"):
+        rows = request().rows
+        rows[key] = replace(rows[key], vectors=payloads)
+        result = session().rank(request(rows=rows, constraints=Constraints(separations=(("q", "b1"),))))
+        assert result.status == "invalid-input"
+        assert "private" not in repr(result) and not hasattr(result, "hits")
+
+
+@pytest.mark.parametrize("phase", ["validation", "scoring", "publication"])
+def test_cancellation_prevents_publication_and_permits_reuse(monkeypatch, phase):
+    from gpu_accelerated_face_detection import _ranking
+
+    stopped = False
+    if phase == "validation":
+        class CancellingRows(dict):
+            def __getitem__(self, key):
+                nonlocal stopped
+                stopped = True
+                return super().__getitem__(key)
+
+        sample = request(rows=CancellingRows(request().rows))
+    else:
+        sample = request()
+        target = "_score_block" if phase == "scoring" else "_page"
+        actual = getattr(_ranking, target)
+
+        def stop_after(*args):
+            nonlocal stopped
+            result = actual(*args)
+            stopped = True
+            return result
+
+        monkeypatch.setattr(_ranking, target, stop_after)
+    active = session(block_size=1, cancelled=lambda: stopped)
+    result = active.rank(sample)
+    assert result.status == "cancelled" and not hasattr(result, "hits")
+    stopped = False
+    monkeypatch.undo()
+    assert active.rank(request()).coverage.photos == 3
+
+
+def test_offline_nonretention_and_bounded_diagnostics(monkeypatch):
+    import gc
+    import socket
+    import weakref
+
+    class Rows(dict):
+        pass
+
+    def unexpected(*args):
+        raise AssertionError("unexpected external access")
+
+    monkeypatch.setattr(socket, "socket", unexpected)
+    monkeypatch.setattr(socket, "getaddrinfo", unexpected)
+    monkeypatch.setattr("builtins.open", unexpected)
+    active = session()
+    rows = Rows({"sensitive": row("private", .5)})
+    borrowed = weakref.ref(rows)
+    sample = request(rows=rows, revision="hidden")
+    result = active.rank(sample)
+    assert result.hits[0].photo == "private"
+    for record in (sample, result, result.hits[0], result.hits[0].matches[0]):
+        assert all(label not in repr(record) for label in ("private", "sensitive", "hidden"))
+    del sample, rows
+    gc.collect()
+    assert borrowed() is None
+
+    def failure():
+        raise RuntimeError("private")
+
+    refusal = session(cancelled=failure).rank(request())
+    assert refusal.status == "failed"
+    assert "private" not in repr(refusal)
+
+
+def test_cancellation_probe_failure_during_gallery_read_is_not_bad_input():
+    failed = False
+
+    class Rows(dict):
+        def __getitem__(self, key):
+            nonlocal failed
+            failed = True
+            return super().__getitem__(key)
+
+    def probe():
+        if failed:
+            raise ValueError("private")
+        return False
+
+    result = session(cancelled=probe).rank(request(rows=Rows(request().rows)))
+    assert result.status == "failed" and "private" not in repr(result)
+
+
+@pytest.mark.parametrize("scores", [[], [.5], [math.nan] * 4, [math.inf] * 4])
+def test_bad_internal_block_never_yields_partial_evidence(monkeypatch, scores):
+    from gpu_accelerated_face_detection import _ranking
+
+    monkeypatch.setattr(_ranking, "_score_block", lambda *args: scores)
+    outcome = session().rank(request())
+    assert outcome.status == "failed" and not hasattr(outcome, "hits")
+
+
+def test_late_pressure_keeps_the_prefix_and_retries_only_the_failed_range(monkeypatch):
+    from gpu_accelerated_face_detection import _ranking
+
+    actual = _ranking._score_block
+    attempts = []
+
+    def interrupted(candidates, start, stop, branches, check):
+        attempts.append((start, stop))
+        if (start, stop) == (2, 4):
+            raise MemoryError
+        return actual(candidates, start, stop, branches, check)
+
+    monkeypatch.setattr(_ranking, "_score_block", interrupted)
+    result = session(block_size=2).rank(request())
+    assert attempts == [(0, 2), (2, 4), (2, 3), (3, 4)]
+    assert [m.observation for h in result.hits for m in h.matches] == ["b1", "b2", "c1", "d1"]
+
+
+def test_cutoff_is_optional_and_applies_to_supporting_faces_individually():
+    sample = request(rows={"b": row("B", -.4), "c": row("C", -.5), "b2": row("B", -.8)})
+    unfiltered = session().rank(sample)
+    assert [h.score for h in unfiltered.hits] == pytest.approx([-.4, -.5])
+    assert len(unfiltered.hits[0].matches) == 2
+    filtered = session(policy=replace(POLICY, thresholds=(("cutoff", -.5),))).rank(sample)
+    assert [m.observation for h in filtered.hits for m in h.matches] == ["b", "c"]
+    assert session().rank(request(rows={})).hits == ()

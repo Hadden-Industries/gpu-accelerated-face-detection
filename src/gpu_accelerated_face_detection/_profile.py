@@ -52,18 +52,7 @@ def _validate_profile(description: Description) -> dict[str, int]:
     ):
         raise ValueError
 
-    if type(description.spaces) is not tuple or not description.spaces:
-        raise ValueError
-    dimensions = {}
-    for space in description.spaces:
-        if (
-            type(space) is not Space or not _identifier(space.id) or space.id in dimensions
-            or type(space.dimension) is not int or space.dimension < 1
-            or type(space.layout) is not str or space.layout != "fp32-le"
-        ):
-            raise ValueError
-        dimensions[space.id] = space.dimension
-
+    dimensions = _validate_scoring(description.spaces, description.policy)
     settings = description.reference
     if settings is not None and (
         type(settings) is not ReferenceSettings or len(dimensions) != 1
@@ -80,7 +69,23 @@ def _validate_profile(description: Description) -> dict[str, int]:
     ):
         raise ValueError
 
-    policy = description.policy
+    return dimensions
+
+
+def _validate_scoring(spaces: tuple[Space, ...], policy: Policy | None) -> dict[str, int]:
+    """Bind immutable vector layouts and ordered weights for inference or comparison."""
+    if type(spaces) is not tuple or not spaces:
+        raise ValueError
+    dimensions = {}
+    for space in spaces:
+        if (
+            type(space) is not Space or not _identifier(space.id) or space.id in dimensions
+            or type(space.dimension) is not int or space.dimension < 1
+            or type(space.layout) is not str or space.layout != "fp32-le"
+        ):
+            raise ValueError
+        dimensions[space.id] = space.dimension
+
     if type(policy) is not Policy or not _identifier(policy.id):
         raise ValueError
     weights = _entries(policy.weights)

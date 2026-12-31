@@ -17,6 +17,7 @@ from .analysis import (
     FailureStage, FailureStatus, Geometry, MissingReason, Observation, Pair, QualityCues,
     QualityTier, Reembedding, ReembedRequest,
 )
+from .gallery import RankFailure, Ranking, RankRequest
 
 if TYPE_CHECKING:
     from ._reference import Reference
@@ -150,7 +151,7 @@ def _observation(
     """Validate one detection and detach its mappings from adapter scratch."""
     if (
         type(face) is not Observation or not _finite(face.score)
-        or type(face.tier) is not str or face.tier not in get_args(QualityTier)
+        or not _valid_tier(face.tier)
     ):
         raise ValueError
     _validate_geometry(face, width, height)
@@ -163,15 +164,26 @@ def _observation(
         or not 0 <= cues.mean_luma <= 255 or cues.laplacian_variance < 0
     ):
         raise ValueError
-    vectors = _snapshot(face.vectors, dimensions)
+    vectors = _vectors(face.vectors, dimensions)
     missing = _snapshot(face.missing, dimensions)
     if vectors.keys() & missing.keys() or vectors.keys() | missing.keys() != dimensions.keys():
         raise ValueError
     if any(type(code) is not str or code not in get_args(MissingReason) for code in missing.values()):
         raise ValueError
+    return replace(face, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
+
+
+def _valid_tier(value: object) -> bool:
+    """Only plain contract labels cross the session boundary."""
+    return type(value) is str and value in get_args(QualityTier)
+
+
+def _vectors(source: Mapping[str, bytes], dimensions: dict[str, int]) -> dict[str, bytes]:
+    """Snapshot unique branch bindings without copying immutable payloads."""
+    vectors = _snapshot(source, dimensions)
     if any(not _unit_vector(value, dimensions[key]) for key, value in vectors.items()):
         raise ValueError
-    return replace(face, vectors=MappingProxyType(vectors), missing=MappingProxyType(missing))
+    return vectors
 
 
 def _observations(
@@ -179,7 +191,7 @@ def _observations(
     check: Callable[[], None] | None = None,
 ) -> MappingProxyType[str, Observation]:
     """Reject the entire batch on a bad row, duplicate key or ambiguous hint."""
-    if type(rows) is not tuple or type(pairs) is not tuple:
+    if type(rows) is not tuple:
         raise ValueError
     observations = {}
     for row in rows:
@@ -191,8 +203,20 @@ def _observations(
         if not _identifier(key) or key in observations:
             raise ValueError
         observations[key] = _observation(face, width, height, dimensions)
+    _validate_pairs(pairs, observations, check)
+    return MappingProxyType(observations)
+
+
+def _validate_pairs(
+    pairs: tuple[Pair, ...], observations: Mapping, check: Callable[[], None] | None = None,
+) -> None:
+    """Validate unique hint endpoints before applying any photo-specific rules."""
+    if type(pairs) is not tuple:
+        raise ValueError
     seen = set()
     for pair in pairs:
+        if check is not None:
+            check()
         if (
             type(pair) is not Pair or type(pair.kind) is not str
             or pair.kind not in ("distinct", "possible-repeat", "unknown")
@@ -203,7 +227,6 @@ def _observations(
         if len(endpoints) != 2 or endpoints in seen or not endpoints <= observations.keys():
             raise ValueError
         seen.add(endpoints)
-    return MappingProxyType(observations)
 
 
 class _SolverLimit(Exception):
@@ -256,7 +279,7 @@ def _dependency_kind(error: BaseException) -> Literal["runtime", "dependency"] |
 
 
 def _failure(
-    error: Exception | AsyncCancelledError, stage: FailureStage,
+    error: Exception | AsyncCancelledError, stage: FailureStage | Literal["rank"],
 ) -> tuple[FailureStatus, str]:
     """Classify a failure without retaining native exceptions."""
     if isinstance(error, (CancelledError, AsyncCancelledError)):
@@ -370,6 +393,13 @@ class _Session:
         """Bind each vector directly to its caller's ID in a single atomic call."""
         return self._run(request, ReembedRequest)
 
+    def rank(self, request: RankRequest) -> Ranking | RankFailure:
+        """No numerical comparison provider was selected."""
+        bindings = _rank_bindings(request)
+        if not all(bindings.values()):
+            return RankFailure(**bindings, status="invalid-input", reason="request-binding")
+        return RankFailure(**bindings, status="unavailable", reason="rank-unavailable")
+
     def _run(self, request, expected):
         """Share operation admission, pixel lifetime and bounded failure reporting."""
         bindings = dict(token="", profile="", photo="")
@@ -423,3 +453,14 @@ class _Session:
         except (Exception, AsyncCancelledError) as error:
             status, reason = _failure(error, stage)
             return AnalysisFailure(**bindings, operation=operation, stage=stage, status=status, reason=reason)
+
+
+def _rank_bindings(request: RankRequest) -> dict[str, str]:
+    """Echo identifiers without probing foreign records."""
+    bindings = dict(token="", profile="", revision="")
+    if type(request) is RankRequest:
+        for name in bindings:
+            value = getattr(request, name)
+            if _identifier(value):
+                bindings[name] = value
+    return bindings
