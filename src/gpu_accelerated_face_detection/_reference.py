@@ -165,8 +165,21 @@ _MIN_SUM_NORM = 4 * math.ulp(1.)
 _COSINE_SQUARED_LIMIT = (1 - Fraction(_MIN_SUM_NORM)**2 / 2)**2
 
 
+def _flip_midpoint_side(u, v, a, b, c, midpoint):
+    """Return a signed comparison of the exact magnitude to midpoint * 2**-150."""
+    # Square the component (u√b + v√a) / √(2ab + 2c√ab) and clear
+    # the positive denominator. Only the sign of p + q√ab matters.
+    twice_square = 2 * midpoint**2
+    p = ((u*u*b + v*v*a) << 300) - twice_square*a*b
+    q = ((2*u*v) << 300) - twice_square*c
+    if p*q >= 0:
+        return p + q
+    difference = p*p - q*q*a*b
+    return difference if p > 0 else -difference
+
+
 def _flip_direction(original: np.ndarray, flipped: np.ndarray) -> np.ndarray | None:
-    """Normalize the unit sum, preserving cancellation in each coordinate."""
+    """Round the unit sum's direction directly to FP32, rejecting sums at or below cutoff."""
     # Every FP32 value is an integer multiple of 2**-149. On this grid,
     # compare 2 + 2*cos(angle) to the squared cutoff without rounding.
     x = [int(math.ldexp(v, 149)) for v in original]
@@ -178,24 +191,44 @@ def _flip_direction(original: np.ndarray, flipped: np.ndarray) -> np.ndarray | N
     if c < 0 and c*c * limit.denominator >= a*b * limit.numerator:
         return None
 
-    # Even a large sum can have nearly opposite terms in one coordinate.
-    # Multiply the unit sum by both lengths before rounding to binary64.
-    # Each length is at least one, so 256 fractional bits bound relative
-    # root error by 2**-256. Even after division by a sum just above 2**-50,
-    # the root errors contribute less than the smallest FP32 subnormal.
+    # Scale the unit sum by √ab * 2**256. Since both lengths are at
+    # least one, flooring the two roots perturbs the unscaled sum by
+    # at most 2 * 2**-256 in norm. Flooring its length adds at most
+    # 2**-256. Even dividing by just over 2**-50 leaves the normalized
+    # error below 2**-200, well under one midpoint grid unit (2**-150).
     length_x = math.isqrt(a << 512)
     length_y = math.isqrt(b << 512)
-    direction = np.empty(len(x), np.float64)
-    for i, (u, v) in enumerate(zip(x, y)):
+    components = [u * length_y + v * length_x for u, v in zip(x, y)]
+    length = math.isqrt(math.sumprod(components, components))
+    direction = np.empty(len(x), "<f4")
+    for i, (u, v, component) in enumerate(zip(x, y, components)):
         if u == v == 0:
             # The integer grid discards the sign of a pair of negative zeros.
             direction[i] = original[i] + flipped[i]
-        elif u*v < 0 and u*u*b == v*v*a:
-            # Exact cancellation must give +0 even if the roots round differently.
-            direction[i] = 0.
-        else:
-            direction[i] = u * length_y + v * length_x
-    return direction / math.hypot(*direction)
+            continue
+        # A nonzero negative residual must retain its sign even at zero.
+        sign = u or v
+        if u*v < 0:
+            balance = u*u*b - v*v*a
+            if balance == 0:
+                direction[i] = 0.
+                continue
+            sign = u if balance > 0 else v
+
+        # Rounding to the grid gives total error strictly below one unit.
+        # All FP32 midpoints are integers here, so only landing on one
+        # requires an exact comparison. Subnormals have step two.
+        magnitude = ((abs(component) << 150) + length//2) // length
+        step = 1 << max(1, magnitude.bit_length() - 24)
+        lower = magnitude - magnitude % step
+        midpoint = lower + step//2
+        side = magnitude - midpoint
+        if side == 0:
+            side = _flip_midpoint_side(u, v, a, b, c, midpoint)
+        round_up = side > 0 or (side == 0 and (lower // step) % 2 == 1)
+        endpoint = lower + step if round_up else lower
+        direction[i] = math.copysign(math.ldexp(endpoint, -150), sign)
+    return direction
 
 
 class Reference:
@@ -314,9 +347,7 @@ class Reference:
                 vector = _flip_direction(original, flipped)
         if vector is None:
             return None
-        # A finite unit vector can have components that round to subnormals or zero.
-        with np.errstate(under="ignore"):
-            return vector.astype("<f4").tobytes()
+        return vector.tobytes()
 
     def _observe(self, image: np.ndarray, face: Detection) -> Observation:
         """Measure quality before embedding can recycle the aligned pixels."""

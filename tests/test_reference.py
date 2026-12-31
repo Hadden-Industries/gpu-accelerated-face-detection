@@ -2309,7 +2309,7 @@ def test_normalized_sum_rejects_residue_but_allows_tiny_features(operation, oppo
 def assert_flip_pair(a, b, expected):
     """Check both view orders and both consumers, including the small components."""
     for pair in ((a, b), (b, a)):
-        active = session(Detector([FACE]), Encoder(*(pair * 2)), dimension=3)
+        active = session(Detector([FACE]), Encoder(*(pair * 2)), dimension=len(a))
         request = reembed_request()
         with np.errstate(all="raise"):
             result = active.analyze(REQUEST)
@@ -2323,7 +2323,46 @@ def assert_flip_pair(a, b, expected):
             assert not face.vectors and face.missing == {"xy": "invalid-vector"}
         else:
             assert not face.missing
-            assert face.vectors == {"xy": struct.pack("<3f", *expected)}
+            assert face.vectors == {"xy": struct.pack(f"<{len(a)}f", *expected)}
+
+
+@pytest.mark.parametrize("scale", [1, 3])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("k,units", [(6, 1), (7, 1), (8, 0)])
+def test_flip_subnormal_midpoint(scale, sign, k, units):
+    """The third component at k=7 is just above half a subnormal step."""
+    # With t=2**-29, its magnitude in subnormal units is
+    # 6/(5+k) * (1 + (k-5)*(3*k+5)*t²/8 + O(t⁴)).
+    a = (2**60, 5*2**31, sign*3*2**-117)
+    b = (-scale, k*scale*2**-29, 0)
+    assert_flip_pair(a, b, ((k-5)*2**-30, 1, sign*float(units)*2**-149))
+
+
+@pytest.mark.parametrize("scale", [1, 3])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("k,steps", [(4, 2), (7, 3), (8, 4)])
+def test_flip_normal_midpoint(scale, sign, k, steps):
+    """The fifth magnitude at k=7 rounds down to little-endian 03008032."""
+    # The leading 2**-26 + k*2**-50 loses a positive correction of order
+    # 2**-78 from normalization, decisive at the midpoint for odd k.
+    a = (1, 1, 0, 0, sign*2**-25)
+    b = (0, 0, scale, scale, sign*k*scale*2**-49)
+    assert_flip_pair(a, b, (.5, .5, .5, .5, sign*(2**-26 + steps*2**-49)))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("last,rounded", [
+    (1, (1, 16, 4, 2, 1)), (2, (0, 16, 4, 2, 1)), (3, (0, 15, 3, 1, 1)),
+])
+def test_flip_exact_midpoints(sign, last, rounded):
+    """Check both tie parities and perturb the norm below binary64 resolution."""
+    # Each block contributes 1023 * 1024**j squared units. With last=2,
+    # adding the initial one makes the norm exactly 2**150 units, or 2.
+    tail = [n << (5*j) for j in range(1, 30) for n in (31, 7, 3, 2)] + [0]*7
+    unit = sign*2**-149
+    view = [n*unit for n in [1, 31, 7, 3, last] + tail]
+    expected = [n*unit for n in rounded] + [n*unit/2 for n in tail]
+    assert_flip_pair(view, view, expected)
 
 
 def test_flip_accepts_minimum_subnormal_view():
