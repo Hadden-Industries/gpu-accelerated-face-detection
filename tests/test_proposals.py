@@ -331,6 +331,33 @@ def test_independent_burst_mean_controls_evidence_cutoff_and_priority():
     assert partition(result) == {tuple("abe"), tuple("cd")}
 
 
+@pytest.mark.parametrize("coefficients, added, expected", [
+    ((1, 0, 1, -.5, 3), "S", .25),       # Unchanged A against B and S.
+    ((1, 3, .5, 1.25, 1), "S", .75),     # Opposite direction now wins.
+    ((1, 3, .5, 1.25, 1.5), "A", 1.0625),  # Both operands involving A change.
+])
+def test_join_reuses_only_unchanged_independent_means(coefficients, added, expected):
+    # Exact binary offsets keep all three edges within the priority guard.
+    # After the join the respective minimum offsets are 1*(1-.5)/2,
+    # .5*(1+2)/2 and .5*(1.25+3)/2, in units of step squared.
+    base, step = 1 - 2**-20, 2**-24
+    cutoff = base**2 + expected * step**2
+    for x, y, z in permutations("abc"):
+        keys = (x + "1", x + "2", y + "1", y + "2", z + "1")
+        rows = {
+            key: replace(face(key), burst=event, vectors={"x": struct.pack("<ff", base, c * step)})
+            for key, event, c in zip(keys, ("A", "S", "B", "S", added), coefficients)
+        }
+        owner = gallery.Constraints(links=(owner_pair(*keys[:2]), owner_pair(*keys[2:4])))
+        sample = request(rows, constraints=owner)
+        accepted = session((("linkage", cutoff),) + THRESHOLDS[1:]).propose(sample)
+        assert partition(accepted) == {tuple(sorted(rows))}
+        assert accepted.groups[0].scores[-1].score == cutoff
+        above = math.nextafter(cutoff, math.inf)
+        refused = session((("linkage", above),) + THRESHOLDS[1:]).propose(sample)
+        assert partition(refused) == {tuple(sorted((*keys[:2], keys[4]))), keys[2:4]}
+
+
 def test_minority_independent_event_keeps_inclusive_cutoff():
     rows = angles(0, 0, 30, 0, 0)
     rows["d"] = replace(rows["d"], burst="a")
@@ -359,9 +386,11 @@ def test_nomination_preserves_distinct_candidates_in_one_burst(scores, linked_wi
         assert tuple(sorted(winner)) in partition(result)
 
 
-@pytest.mark.parametrize("tied", [False, True])
-@pytest.mark.parametrize("size", [40, 80])
-def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
+@pytest.mark.parametrize("tied, size, linked", [
+    (False, 40, False), (False, 80, False), (True, 40, False), (True, 80, False),
+    (True, 32, True), (True, 64, True),
+])
+def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size, linked):
     from gpu_accelerated_face_detection import _proposals
 
     provider = package.open_gallery_reference(
@@ -382,6 +411,16 @@ def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
             vector = (math.cos(theta), math.sin(theta), 0.)
         rows[key] = replace(face(key), burst=key if i < 2 else "frames",
                             vectors={"x": struct.pack("<fff", *vector)})
+    evidence_order = tuple(rows)[1:]
+    anchors = [struct.unpack("<fff", row.vectors["x"]) for row in list(rows.values())[:2]]
+    links = []
+    if linked:
+        # The first burst has many originals, but still one vote. Growing
+        # "frames" leaves both anchor bursts unchanged against every rival.
+        for i in range(1, size):
+            key = f"000-{i:03}"
+            rows[key] = replace(rows["000"], photo=key)
+            links.append(owner_pair("000", key))
     direct = _proposals._dot
     calls = 0
 
@@ -391,12 +430,12 @@ def test_growing_shared_burst_bounds_direct_work(monkeypatch, tied, size):
         return direct(*args)
 
     monkeypatch.setattr(_proposals, "_dot", count)
-    sample = request(rows)
+    sample = request(rows, constraints=gallery.Constraints(links=tuple(links)))
     result = provider.propose(sample)
-    assert partition(result) == {tuple(rows)}
+    assert partition(result) == {tuple(sorted(rows))}
     evidence = result.groups[0].scores
-    assert tuple(item.second for item in evidence) == tuple(rows)[1:]
-    anchors = [struct.unpack("<fff", row.vectors["x"]) for row in list(rows.values())[:2]]
+    assert tuple(item.second for item in evidence) == evidence_order
+    assert evidence[0].score == math.sumprod(*anchors)
     for item in evidence[1:]:
         frame = struct.unpack("<fff", rows[item.second].vectors["x"])
         assert item.score == math.fsum(math.sumprod(a, frame) for a in anchors) / 2
