@@ -12,6 +12,17 @@ def box(x):
     return (x, 0, x + 21, 10)
 
 
+def test_evaluation_public_api():
+    expected = {
+        "Box", "Face", "Photo", "Detection", "ImageResult", "Recall", "Counts", "DetectionReport",
+        "Probe", "Scope", "Extra", "Hit", "Query", "Link", "Run", "Point", "Coverage", "Page",
+        "Search", "Report", "Support", "Actions", "Groups", "Comparison", "Frozen",
+        "detect", "score", "freeze",
+    }
+    assert set(ev.__all__) == expected
+    assert all(hasattr(ev, name) for name in expected)
+
+
 def test_matching_is_maximum_at_each_inclusive_iou_and_keeps_negatives():
     a = ev.Face("A", box(10), "a", "small")
     b = ev.Face("B", box(17), None)
@@ -417,6 +428,57 @@ def test_group_support_distinguishes_targets_of_equally_wrong_actions():
         assert [row.key for row in left if row.placement_abstentions] == [w]
         assert [row.key for row in right if row.placement_abstentions] == [a]
         assert [row.wrong for row in left] == [row.wrong for row in right]
+
+
+@pytest.mark.parametrize("kind", ["assignment", "weak", "union", "merge"])
+def test_anchor_only_join_identifies_affected_events_and_people(kind):
+    scope, run = pilot()
+    scope = replace(scope, separations=(("EA", "EB"), ("EA", "EC")))
+
+    def joined(key):
+        return ev.score(scope, replace(run, links=(ev.Link(kind, "EA", key),)), POINT)
+
+    first, second = joined("EB"), joined("EC")
+    assert first.groups == second.groups
+    assert first.search == second.search
+    assert first != second
+    for rows, affected in ((first.by_event, {"EA", "EB"}), (first.by_person, {"a", "b"}),
+                           (second.by_event, {"EA", "EC"}), (second.by_person, {"a", "c"})):
+        assert {r.key for r in rows if r.violations == 1} == affected
+        assert {r.key: a for r in rows for a in r.actions if a.total} == {
+            key: ev.Actions(kind, 1, 1) for key in affected
+        }
+        assert all(r.placement_eligible == 0 for r in rows)
+
+
+def test_join_support_distinguishes_link_endpoints_from_violated_pairs():
+    scope, run = pilot()
+    photos = tuple(replace(p, event="EA") if p.id == "EB" else p for p in scope.photos)
+    scope = replace(scope, photos=photos, eligible=("A1", "R2"),
+                    separations=(("EA", "EB"), ("A1", "EB")))
+    links = (ev.Link("assignment", "A1", "EA"), ev.Link("merge", "EA", "EB"),
+             ev.Link("union", "R2", "A1"))
+    report = frozen_pilot(scope).compare(run, replace(run, profile="dual", links=links)).candidate
+    events = {r.key: r for r in report.by_event}
+    people = {r.key: r for r in report.by_person}
+    assert (events["EA"].violations, events["A1"].violations, events["R2"].violations) == (2, 1, 0)
+    assert (people["a"].violations, people["b"].violations) == (2, 2)
+    # The first placement was pure at the time. The later same-person union
+    # joins a contaminated group and counts once for that person.
+    assignment = ev.Actions("assignment", 1, 0)
+    merge = ev.Actions("merge", 1, 1)
+    union = ev.Actions("union", 1, 1)
+
+    def active(row):
+        return {a for a in row.actions if a.total}
+
+    assert active(events["EA"]) == {assignment, merge}
+    assert active(events["A1"]) == {assignment, union}
+    assert active(events["R2"]) == {union}
+    assert active(people["a"]) == {assignment, merge, union}
+    assert active(people["b"]) == {merge}
+    assert people["a"].placement_contaminated == 2
+    assert people["a"].wrong == sum(p.wrong for p in report.search.pages if p.person == "a")
 
 
 def test_final_group_purity_reaches_all_placed_targets_but_never_anchors():

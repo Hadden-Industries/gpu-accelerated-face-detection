@@ -16,8 +16,15 @@ from statistics import mean
 from typing import Literal
 
 from ._evaluation_detection import (
-    Box, Detection, DetectionReport, Face, ImageResult, Photo, _rectangle, detect,
+    Box, Counts, Detection, DetectionReport, Face, ImageResult, Photo, Recall, _rectangle, detect,
     detect_with_unmatched, identifier, labels, number, rate, require, rows, unique,
+)
+
+__all__ = (
+    "Box", "Face", "Photo", "Detection", "ImageResult", "Recall", "Counts", "DetectionReport",
+    "Probe", "Scope", "Extra", "Hit", "Query", "Link", "Run", "Point", "Coverage", "Page",
+    "Search", "Report", "Support", "Actions", "Groups", "Comparison", "Frozen",
+    "detect", "score", "freeze",
 )
 
 
@@ -478,6 +485,10 @@ class Support:
     Enrollment blocks a completed query when its page remains unavailable.
     Wrong counts search suggestions only. Placement counts partition eligible
     targets by final group purity or abstention, excluding enrollment anchors.
+    Actions count links at replay time by their actual endpoints, including
+    anchors. Violations count original separation pairs joined in the final
+    partition by the separated endpoints. Each fact counts once per distinct
+    endpoint row, so rows can overlap. Neither counts all affected targets.
     """
 
     key: str
@@ -501,6 +512,8 @@ class Support:
     placement_correct: int
     placement_abstentions: int
     placement_contaminated: int
+    actions: tuple[Actions, ...]
+    violations: int
 
     @property
     def all_attempts(self) -> Coverage:
@@ -512,7 +525,7 @@ _Placement = Literal["correct", "abstained", "contaminated"]
 
 
 def _support_rows(scope: Scope, detection: DetectionReport, search: Search, processing: _Processing,
-                  placements: dict[str, _Placement],
+                  placements: dict[str, _Placement], joins: dict[str, _JoinCounts],
                   by: Literal["event", "person"]) -> tuple[Support, ...]:
     """Count repeated depictions separately from canonical originals."""
     photos, faces, pages = defaultdict(set), defaultdict(list), defaultdict(list)
@@ -533,6 +546,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search, proc
     for key, originals in photos.items():
         scores = [p.score for p in pages[key] if p.kind == "known"]
         outcomes = Counter(placements[f] for f in faces[key] if f in placements)
+        counts = joins.get(key) or _JoinCounts()
         result.append(Support(
             key, len(originals), len(faces[key]),
             sum(f not in detection.primary.matched for f in faces[key]),
@@ -546,6 +560,7 @@ def _support_rows(scope: Scope, detection: DetectionReport, search: Search, proc
             sum(p.completed and not p.available for p in pages[key]),
             sum(p.wrong for p in pages[key]), mean(scores) if scores else None,
             outcomes.total(), outcomes["correct"], outcomes["abstained"], outcomes["contaminated"],
+            counts.actions(), counts.violations,
         ))
     return tuple(result)
 
@@ -577,10 +592,10 @@ def _score(scope: Scope, run: Run, point: Point, *, combined: bool) -> Report:
                              attempts, unique(run.indexed_faces))
     search = _search(scope, run, number(point.suggestion), observed, truth, decisions,
                      detection, unmatched, processing, combined=combined)
-    groups, placements = _groups(scope, run, observed, truth, decisions, combined=combined)
+    groups, placements, events, people = _groups(scope, run, observed, truth, decisions, combined=combined)
     return Report(detection, search, groups, Fraction(100 * run.reviews, len(scope.photos)), run.peak_bytes,
-                  _support_rows(scope, detection, search, processing, placements, "event"),
-                  _support_rows(scope, detection, search, processing, placements, "person"), scope.cohort)
+                  _support_rows(scope, detection, search, processing, placements, events, "event"),
+                  _support_rows(scope, detection, search, processing, placements, people, "person"), scope.cohort)
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,9 +634,25 @@ class Groups:
         return rate(self.correct, self.eligible)
 
 
+_KINDS = ("assignment", "weak", "union", "merge")
+
+
+@dataclass(slots=True)
+class _JoinCounts:
+    """Accumulate the same replay facts for the whole run and each endpoint row."""
+
+    totals: Counter[str] = field(default_factory=Counter)
+    errors: Counter[str] = field(default_factory=Counter)
+    violations: int = 0
+
+    def actions(self) -> tuple[Actions, ...]:
+        return tuple(Actions(k, self.totals[k], self.errors[k]) for k in _KINDS)
+
+
 def _groups(scope: Scope, run: Run, observed: frozenset[str],
             truth: dict[str, tuple[Photo, Face]], decisions: _Decisions, *,
-            combined: bool) -> tuple[Groups, dict[str, _Placement]]:
+            combined: bool) -> tuple[Groups, dict[str, _Placement],
+                                     dict[str, _JoinCounts], dict[str, _JoinCounts]]:
     """Replay once for action errors and final outcomes of all eligible targets."""
     from networkx.utils import UnionFind
 
@@ -639,23 +670,38 @@ def _groups(scope: Scope, run: Run, observed: frozenset[str],
         if key != group[0]:
             partitions.union(key, group[0])
     linked = set()
-    kinds = ("assignment", "weak", "union", "merge")
-    totals, errors = Counter(), Counter()
+    overall = _JoinCounts()
+    events: defaultdict[str, _JoinCounts] = defaultdict(_JoinCounts)
+    identities: defaultdict[str, _JoinCounts] = defaultdict(_JoinCounts)
+
+    def affected(left: str, right: str):
+        yield overall
+        p, f = truth[left]
+        q, g = truth[right]
+        for event in {p.event, q.event}:
+            yield events[event]
+        for person in {f.person, g.person}:
+            assert person is not None  # All members have identity truth.
+            yield identities[person]
+
     for link in rows(run.links, Link):
-        require(type(link.kind) is str and link.kind in kinds)
+        require(type(link.kind) is str and link.kind in _KINDS)
         for key in (link.left, link.right):
             require(identifier(key) in endpoints and key in observed)
             linked.add(key)
         a, b = partitions[link.left], partitions[link.right]
         require(a != b)
-        totals[link.kind] += 1
         same = pure[a] is not None and pure[a] == pure[b]
-        errors[link.kind] += not same
+        for row in affected(link.left, link.right):
+            row.totals[link.kind] += 1
+            row.errors[link.kind] += not same
         partitions.union(a, b)
         pure[partitions[a]] = pure[a] if same else None
 
-    violations = sum(partitions[a] == partitions[b] for a, b in scope.separations
-                     if a in members and b in members)
+    for a, b in scope.separations:
+        if a in members and b in members and partitions[a] == partitions[b]:
+            for row in affected(a, b):
+                row.violations += 1
     mixed = sum(pure[g] is None for g in {partitions[key] for key in endpoints})
 
     # The contingency table avoids a scan of all faces per cluster or person.
@@ -677,11 +723,11 @@ def _groups(scope: Scope, run: Run, observed: frozenset[str],
             placements[key] = "contaminated" if pure[partitions[key]] is None else "correct"
     outcomes = Counter(placements.values())
     return Groups(
-        tuple(Actions(k, totals[k], errors[k]) for k in kinds), n,
+        overall.actions(), n,
         outcomes["correct"], outcomes["abstained"], mixed,
-        sum(parts > 1 for parts in fragments.values()), violations,
+        sum(parts > 1 for parts in fragments.values()), overall.violations,
         precision / n if n else None, recall / n if n else None,
-    ), placements
+    ), placements, events, identities
 
 
 def _group_truth(scope: Scope, truth: dict[str, tuple[Photo, Face]]):
