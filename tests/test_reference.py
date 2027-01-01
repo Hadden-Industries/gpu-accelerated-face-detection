@@ -159,7 +159,8 @@ def presence(monkeypatch):
         loaded.append(buffer.base)
         net = Net()
         net.names = (("conv2d_21", "conv2d_31") if buffer.base is models.mesh
-                     else ("regressors", "classificators"))
+                     else ("regressors", "classificators") if buffer.base is models.blaze
+                     else ("reshaped_regressor_face_4", "reshaped_classifier_face_4"))
         return net
 
     monkeypatch.setattr(cv2.dnn, "readNetFromTFLite", load)
@@ -176,6 +177,163 @@ def blaze_result(index=0, xy=(0, 0), size=(40, 40), logit=0):
     coords[0, index, :4] = *xy, *size
     scores[0, index] = logit
     return coords, scores
+
+
+@pytest.fixture
+def extended_presence(presence, monkeypatch):
+    from hashlib import sha256
+    from gpu_accelerated_face_detection import review
+
+    models, loaded, blobs, outputs = presence
+    models = replace(models, full_range=bytes(1083786))
+    monkeypatch.setattr(review, "_FULL_RANGE_SHA256", sha256(models.full_range).hexdigest())
+    return models, loaded, blobs, outputs
+
+
+def full_result(logit=-4, ears=(0, 0, 0, 0)):
+    """Cell (24, 24) centres on (98, 98). A stronger corner row is off target."""
+    coords = np.zeros((1, 2304, 16), np.float32)
+    scores = np.full((1, 2304, 1), -10, np.float32)
+    coords[0, 0, 2:4] = 64
+    scores[0, 0] = 20
+    coords[0, 1176, :4] = -2, -2, 64, 64
+    coords[0, 1176, 12:] = ears
+    scores[0, 1176] = logit
+    return coords, scores
+
+
+def test_presence_checks_optional_bytes_before_any_load(extended_presence):
+    models, loaded, _, _ = extended_presence
+    assert repr(models) == "ValidationModels()"
+    for bad in (b"", bytearray(models.full_range), b"x"+models.full_range[1:]):
+        with pytest.raises(ValueError):
+            review_single_pass(validation=replace(models, full_range=bad))
+    assert not loaded
+    assert not review_single_pass(validation=models).validation
+    assert loaded == [models.mesh, models.blaze, models.full_range]
+
+
+@pytest.mark.parametrize("last, expected", [(-3, "rejected"), (-2.9, "inconclusive")])
+def test_presence_small_exact_boundary_and_final_mirror(extended_presence, last, expected):
+    from gpu_accelerated_face_detection import review
+
+    models, _, blobs, outputs = extended_presence
+    below = review_row(16, side=32)
+    below[0] = 2.**-60
+    reference = session(Detector([below, review_row(500, side=32)]), Encoder(*([[1, 0]]*4)), tiles=False)._reference
+    outputs.extend([mesh_result(-3), blaze_result(), blaze_result()]*2 + [full_result()]*3 + [full_result(last)])
+    rgb = np.zeros((800, 1280, 3), np.uint8)
+    rgb[:, :500, 0] = 255
+    result = review.inspect_frame(reference, 1280, 800, memoryview(rgb.reshape(-1)), validation=models)
+    assert result.observations["0"].box == (2.**-60, 284, 32, 316)
+    assert result.validation == {"0": "inconclusive", "1": expected}
+    assert ("1" in result.visible) == (expected != "rejected")
+    assert not outputs and blobs[-2].shape == (1, 3, 192, 192)
+    assert blobs[-2][0, :, 0, 0].tolist() == [1, -1, -1]
+    np.testing.assert_array_equal(blobs[-1], blobs[-2][:, :, :, ::-1])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("opposite, own, expected", [
+    (False, -.01, "rejected"), (True, -.01, "retained"), (False, 0, "retained"),
+])
+def test_presence_same_parent_ear_requires_same_side_and_no_own_support(
+        extended_presence, reverse, opposite, own, expected):
+    models, _, _, outputs = extended_presence
+    rows = [review_row(500, side=192), review_row(620, side=80)]
+    meshes = [mesh_result(3), mesh_result(1)]
+    if reverse:
+        rows.reverse()
+        meshes.reverse()
+    # At scales 2.5 and 3, offsets from centre of 48 and 40 both project to x=620.
+    ears = (0, 0, 38, -2) if opposite else (38, -2, 0, 0)
+    outputs.extend(meshes + [full_result(1, (46, -2, 0, 0)), full_result(1, ears)]
+                   + [full_result()]*3 + [full_result(own)])
+    result = review_single_pass(*rows, validation=models)
+    parent, target = ("1", "0") if reverse else ("0", "1")
+    assert result.validation == {parent: "retained", target: expected}
+    assert result.observations[target].box == (580, 260, 660, 340)
+    assert (target in result.visible) == (expected == "retained")
+    assert bool(result.observations[target].vectors) == (expected == "retained")
+
+
+def test_presence_shares_parent_and_combines_small_and_ear_checks(extended_presence):
+    models, _, _, outputs = extended_presence
+    # Each target overlaps exactly 25% of its area. The first target has
+    # enough support for the small rule alone but too little for an ear.
+    rows = [review_row(500, side=192), review_row(616, side=80), review_row(384, side=80)]
+    outputs.extend([mesh_result(3), mesh_result(-1), blaze_result(), blaze_result(), mesh_result(1),
+                    full_result(1, (46, -2, -50, -2)), full_result(1, (38, -2, -42, -2))]
+                   + [full_result(-1)]*8)
+    result = review_single_pass(*rows, validation=models)
+    assert result.validation == {"0": "retained", "1": "rejected", "2": "rejected"}
+    assert not outputs
+
+
+def test_presence_never_combines_ear_views_across_parents(extended_presence):
+    models, _, _, outputs = extended_presence
+    rows = [review_row(500, side=192), review_row(740, side=192), review_row(620, side=80)]
+    # Each parent places its first ear at x=620 but falls below 0.6 on one view.
+    outputs.extend([mesh_result(3), mesh_result(3), mesh_result(1),
+                    full_result(1, (46, -2, 0, 0)), full_result(.4, (38, -2, 0, 0)),
+                    full_result(.4, (-50, -2, 0, 0)), full_result(1, (-42, -2, 0, 0))])
+    result = review_single_pass(*rows, validation=models)
+    assert result.validation == dict.fromkeys(("0", "1", "2"), "retained")
+    assert not outputs
+
+
+@pytest.mark.parametrize("x, ear, expected", [
+    (615, 620, "retained"), (625, 665, "retained"), (705, 665, "rejected"),
+])
+def test_presence_ear_overlap_and_half_open_edges(extended_presence, x, ear, expected):
+    models, _, _, outputs = extended_presence
+    # At x=615 overlap exceeds 25%, at 625 the ear touches the exclusive
+    # right edge, at 705 the inclusive left edge. A later tied row misses.
+    rows = [review_row(500, side=192), review_row(x, side=80)]
+    outputs.extend([mesh_result(3), mesh_result(1)])
+    for offset in ((46, 38) if ear == 620 else (64, 53)):
+        coords, scores = full_result(1, (offset, -2, 0, 0))
+        coords[0, 1177, :4] = -6, -2, 64, 64
+        scores[0, 1177] = 1
+        outputs.append((coords, scores))
+    outputs.extend([full_result()]*4)
+    result = review_single_pass(*rows, validation=models)
+    assert result.validation == {"0": "retained", "1": expected}
+
+
+@pytest.mark.parametrize("second, expected", [(.69, "rejected"), (.70, "retained")])
+def test_presence_short_range_second_crop_can_protect_small_box(extended_presence, second, expected):
+    models, _, _, outputs = extended_presence
+    outputs.extend([mesh_result(-3), blaze_result(0, (60, 60), logit=.5),
+                    blaze_result(0, (60, 60), logit=second)] + [full_result()]*4)
+    result = review_single_pass(review_row(side=80), validation=models)
+    assert result.validation == {"0": expected}
+
+
+@pytest.mark.parametrize("fault", ["shape", "nan", "dtype", "cancel"])
+def test_presence_late_full_range_failure_prevents_all_recognition(extended_presence, fault):
+    from gpu_accelerated_face_detection import review
+
+    models, _, _, outputs = extended_presence
+    coords, logits = full_result()
+    if fault == "shape":
+        coords = coords.reshape(1, -1)
+    elif fault == "nan":
+        coords[0, -1, -1] = np.nan
+    elif fault == "dtype":
+        logits = logits.astype(np.float64)
+    outputs.extend([mesh_result(1), mesh_result(-1), blaze_result(), blaze_result()]
+                   + [full_result()]*3 + [(coords, logits)])
+
+    def check():
+        if fault == "cancel" and not outputs:
+            raise CancelledError
+
+    encoder = Encoder(*([[1, 0]]*4))
+    reference = session(Detector([review_row(300), review_row(900)]), encoder, check, tiles=False)._reference
+    with pytest.raises(CancelledError if fault == "cancel" else ValueError):
+        review.inspect_frame(reference, 1280, 800, memoryview(bytes(1280*800*3)), validation=models)
+    assert not outputs and not encoder.aligned and not encoder.edges
 
 
 def test_presence_checks_both_assets_before_loading_or_detecting(presence):

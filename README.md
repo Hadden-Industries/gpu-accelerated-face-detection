@@ -52,9 +52,12 @@ models = review.ValidationModels(mesh=mesh_bytes, blaze=blaze_bytes)
 frame = review.inspect_frame(reference, width, height, pixels, validation=models)
 ```
 
-Both buffers must match the [MediaPipe v0.10.21 pins](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/third_party/external_files.bzl#L312-L344)
+The two required buffers must match the [MediaPipe v0.10.21 pins](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/third_party/external_files.bzl#L312-L344)
 for `face_landmark.tflite` and `face_detection_short_range.tflite` respectively.
-The helper checks both lengths and SHA-256 digests before loading either network
+For additional checks on small regions and possible ears, also pass
+`full_range=full_range_bytes` to `ValidationModels` with the separately authorized
+[face_detection_full_range.tflite](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/third_party/external_files.bzl#L307-L309).
+The helper checks all supplied lengths and SHA-256 digests before loading any network
 into OpenCV DNN once per call, even when no faces are found. It accepts no paths,
 downloads nothing and leaves session capabilities unchanged. A bad asset or
 malformed network output aborts the call.
@@ -65,9 +68,28 @@ entry. A mesh presence logit of at least −2 on a 1.5× square crop gives
 at least 0.6 with centre offset at most 35% on each axis and both dimensions
 between 35% and 165% of the original longer side also gives `retained`.
 Unsupported boxes with a short side below 256 pixels are `inconclusive` to
-reduce missed small faces. Both outcomes proceed to ordinary SFace processing.
+reduce missed small faces. Larger unsupported boxes are `rejected`.
 
-Larger unsupported boxes are `rejected`. They keep their original keys, geometry,
+The optional third model can change either `retained` or `inconclusive` to
+`rejected` under two rules. It uses the same centre and size limits and the
+highest scoring qualifying anchor in each 192×192 crop. A missing qualifying
+anchor gives no support. The scores below are sigmoid transforms of raw logits,
+without probability calibration.
+
+- **Small regions.** For short sides from 32 up to but excluding 256 pixels,
+  require a mesh logit below zero and short-range scores below 2/3 on both
+  crops. Reject only if all four full-range scores are below 0.05 on 2× and
+  3× crops in original and horizontally mirrored orientations.
+- **Possible ears.** For short sides of at least 32 pixels and mesh scores
+  below 0.9, look for another box with a mesh score of at least 0.9, at least
+  twice the short side and overlap at most 25% of the smaller area. On both
+  2.5× and 3× unmirrored crops of that same larger box, require full-range
+  scores of at least 0.6 and the same ear landmark inside the target box.
+  Reject only if all four of the target's own full-range scores are below 0.5.
+
+All remaining boxes proceed to ordinary SFace processing. Nearby real faces
+can be rejected, particularly when small or partly hidden.
+Rejected boxes keep their original keys, geometry,
 scores and sources with unavailable embeddings and no quality cues. They never
 enter recognition or duplicate suppression, and `keep_separate` cannot reveal
 them. Inspect `observations` to audit possible misses. These thresholds are

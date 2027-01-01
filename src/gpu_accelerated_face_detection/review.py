@@ -24,22 +24,27 @@ if TYPE_CHECKING:
 _DEFAULT_OVERLAP_PERCENT: Literal[60, 70] = 60
 _MESH_SHA256 = "1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814"
 _BLAZE_SHA256 = "bbff11cebd1eb27a1e004cae0b0e63ec8c551cbf34a4451148b4908b8db3eca8"
+_FULL_RANGE_SHA256 = "3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ValidationModels:
-    """Caller-supplied MediaPipe face landmark and short-range detection TFLite bytes."""
+    """MediaPipe landmark, short-range and optional full-range TFLite bytes."""
 
     mesh: bytes = field(repr=False)
     blaze: bytes = field(repr=False)
+    full_range: bytes | None = field(default=None, repr=False)
 
-    def _verified_bytes(self) -> tuple[bytes, bytes]:
-        """Return exactly the pair checked before importing the optional provider."""
-        mesh, blaze = self.mesh, self.blaze
+    def _verified_bytes(self) -> tuple[bytes, bytes, bytes | None]:
+        """Check all supplied assets before importing the optional provider."""
+        mesh, blaze, full = self.mesh, self.blaze, self.full_range
         if (type(mesh) is not bytes or len(mesh) != 1242398 or sha256(mesh).hexdigest() != _MESH_SHA256
                 or type(blaze) is not bytes or len(blaze) != 229714 or sha256(blaze).hexdigest() != _BLAZE_SHA256):
             raise ValueError
-        return mesh, blaze
+        if full is not None and (type(full) is not bytes or len(full) != 1083786
+                                 or sha256(full).hexdigest() != _FULL_RANGE_SHA256):
+            raise ValueError
+        return mesh, blaze, full
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -278,7 +283,7 @@ def inspect_frame(
 
     Supply a trusted, already prepared Reference. Keep pixels stable until
     return. A smaller global pass (e.g. 640) joins the original association
-    before keys are assigned. Optional validation checks both pinned models
+    before keys are assigned. Optional validation checks all supplied models
     before inference and classifies every associated box on CPU before
     recognition starts for any face in the frame.
     A leader can claim another box only above overlap_percent of the
@@ -350,10 +355,14 @@ def _inspect(
     decisions = {}
     rejected = {}
     if validator is not None:
-        for i, face in enumerate(faces):
+        geometry = []
+        for face in faces:
+            reference.check()
+            geometry.append(_publish_geometry(face.box, face.landmarks))
+        statuses = validator.classify(image, [box for box, _ in geometry])
+        for i, (face, (box, landmarks)) in enumerate(zip(faces, geometry)):
             key = str(i)
-            box, landmarks = _publish_geometry(face.box, face.landmarks)
-            decisions[key] = validator.classify(image, box)
+            decisions[key] = statuses[i]
             if decisions[key] == "rejected":
                 rejected[key] = Observation(
                     box=box, landmarks=landmarks, score=face.score, tier="unusable",
