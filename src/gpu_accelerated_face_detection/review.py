@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from ._reference import Reference
 
 
+_DEFAULT_OVERLAP_PERCENT: Literal[60, 70] = 60
 _MESH_SHA256 = "1055cb9d4a9ca8b8c688902a3a5194311138ba256bcc94e336d8373a5f30c814"
 _BLAZE_SHA256 = "bbff11cebd1eb27a1e004cae0b0e63ec8c551cbf34a4451148b4908b8db3eca8"
 
@@ -60,7 +61,7 @@ class FrameReview:
     reasons: Mapping[str, str]
     validation: Mapping[str, Literal["retained", "inconclusive", "rejected"]] = field(
         default_factory=lambda: MappingProxyType({}))
-    overlap_percent: Literal[60, 70] = 70
+    overlap_percent: Literal[60, 70] = _DEFAULT_OVERLAP_PERCENT
 
     def keep_separate(self, first: str, second: str) -> "FrameReview":
         """Reveal a shared group in full, preserving all other display decisions.
@@ -271,7 +272,7 @@ def _suppressed(original, check, overlap_percent):
 
 def inspect_frame(
     reference: Reference, width: int, height: int, pixels: memoryview, *, small_edge: int | None = None,
-    validation: ValidationModels | None = None, overlap_percent: Literal[60, 70] = 70,
+    validation: ValidationModels | None = None, overlap_percent: Literal[60, 70] = _DEFAULT_OVERLAP_PERCENT,
 ) -> FrameReview:
     """Borrow flat upright RGB8 for one synchronous, opt-in local review.
 
@@ -281,7 +282,7 @@ def inspect_frame(
     before inference and classifies every associated box on CPU before
     recognition starts for any face in the frame.
     A leader can claim another box only above overlap_percent of the
-    smaller area. Supply the integer 70 (default) or 60 (experimental).
+    smaller area. Supply the integer 60 (default) or 70 for the previous cutoff.
     Invalid inputs and malformed results raise
     ValueError, cancellation raises concurrent.futures.CancelledError,
     allocation failures raise MemoryError and other faults raise RuntimeError.

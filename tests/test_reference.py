@@ -386,8 +386,8 @@ def test_review_quality_rejects_invalid_measurements(changes):
         assess_quality(quality_face(**changes))
 
 
-OVERLAP = "greedy-overlap-over-70-percent-of-smaller-box"
-TRIAL_OVERLAP = "greedy-overlap-over-60-percent-of-smaller-box"
+OVERLAP = "greedy-overlap-over-60-percent-of-smaller-box"
+OVERLAP_70 = "greedy-overlap-over-70-percent-of-smaller-box"
 
 
 def review_single_pass(*rows, **options):
@@ -414,22 +414,35 @@ def test_review_rejects_invalid_overlap_before_processing(percent, presence, mon
     assert not detector.calls and not loaded and not blobs
 
 
-def test_review_trial_can_hide_distinct_depictions_and_restore_only_their_group():
+def test_review_empty_frame_default():
+    from gpu_accelerated_face_detection.review import FrameReview
+
+    assert FrameReview({}, {}, {}, {}, {}).overlap_percent == 60
+
+
+@pytest.mark.parametrize("validate", [False, True])
+def test_review_default_can_hide_distinct_depictions_and_restore_only_their_group(validate, presence):
     # 130/200 overlap despite disjoint landmark ranges. The other pair overlaps by 90%.
     rows = (review_row(400), review_row(470), review_row(900), review_row(920))
-    default = review_single_pass(*rows)
-    assert default == review_single_pass(*rows, overlap_percent=70)
-    assert default.overlap_percent == 70 and default.suppressed == {"2": "3"}
-    trial = review_single_pass(*rows, overlap_percent=60)
-    assert trial.observations == default.observations and trial.sources == default.sources
-    assert trial.suppressed == {"0": "1", "2": "3"}
-    assert trial.reasons == {"0": TRIAL_OVERLAP, "2": TRIAL_OVERLAP}
-    revised = trial.keep_separate("0", "1")
-    assert revised.overlap_percent == 60 and revised.visible == default.visible
-    assert revised.suppressed == {"2": "3"} and revised.reasons == {"2": TRIAL_OVERLAP}
+    models, _, _, outputs = presence
+    if validate:
+        outputs.extend(mesh_result(-2) for _ in range(3 * len(rows)))
+    validation = models if validate else None
+    default = review_single_pass(*rows, validation=validation)
+    assert default == review_single_pass(*rows, validation=validation, overlap_percent=60)
+    assert default.validation == (dict.fromkeys(default.observations, "retained") if validate else {})
+    assert default.overlap_percent == 60 and default.suppressed == {"0": "1", "2": "3"}
+    assert default.reasons == {"0": OVERLAP, "2": OVERLAP}
+    fallback = review_single_pass(*rows, validation=validation, overlap_percent=70)
+    assert fallback.observations == default.observations and fallback.sources == default.sources
+    assert fallback.overlap_percent == 70 and fallback.suppressed == {"2": "3"}
+    assert fallback.reasons == {"2": OVERLAP_70}
+    revised = default.keep_separate("0", "1")
+    assert revised.overlap_percent == 60 and revised.visible == fallback.visible
+    assert revised.suppressed == {"2": "3"} and revised.reasons == {"2": OVERLAP}
 
 
-@pytest.mark.parametrize("percent,centre,reason", [(70, 556, OVERLAP), (60, 568, TRIAL_OVERLAP)])
+@pytest.mark.parametrize("percent,centre,reason", [(70, 556, OVERLAP_70), (60, 568, OVERLAP)])
 @pytest.mark.parametrize("step", [-1, 0, 1])
 def test_review_overlap_of_smaller_box_at_detector_precision(step, percent, centre, reason):
     from gpu_accelerated_face_detection.review import inspect_frame
@@ -471,9 +484,11 @@ def test_review_endpoint_claims_only_its_direct_neighbour():
 def test_review_overlap_uses_both_dimensions_and_preserves_a_prior_claim():
     # 80% in each axis is only 64% area. Both leaders could claim the
     # middle row (81%), but only the higher score gets it.
-    result = review_single_pass(review_row(400, 300, 200, score=.95),
-                                review_row(420, 320, 200, score=.75),
-                                review_row(440, 340, 200, score=.9))
+    rows = (review_row(400, 300, 200, score=.95),
+            review_row(420, 320, 200, score=.75),
+            review_row(440, 340, 200, score=.9))
+    assert review_single_pass(*rows).suppressed == {"1": "0", "2": "0"}
+    result = review_single_pass(*rows, overlap_percent=70)
     assert result.suppressed == {"1": "0"}
     assert set(result.visible) == {"0", "2"}
     assert result.keep_separate("0", "2") is not result
@@ -695,15 +710,16 @@ def test_review_fault_aborts_without_partial_publication(cancel):
         inspect_frame(review_reference(detector, check), 1280, 800, memoryview(bytes(1280*800*3)), small_edge=640)
 
 
-def test_review_restores_tile_offsets_before_greedy_selection():
+@pytest.mark.parametrize("options,expected", [({}, {"0": "2", "1": "2"}), ({"overlap_percent": 70}, {"1": "2"})])
+def test_review_restores_tile_offsets_before_greedy_selection(options, expected):
     from gpu_accelerated_face_detection.review import inspect_frame
 
     detector = Detector([review_row(970, side=160, scale=.8)], [review_row(1000, side=160)],
                         [review_row(1030-720, side=160)])
-    result = inspect_frame(review_reference(detector), 2000, 1000, memoryview(bytes(2000*1000*3)))
+    result = inspect_frame(review_reference(detector), 2000, 1000, memoryview(bytes(2000*1000*3)), **options)
     assert result.sources == {"0": {0}, "1": {1}, "2": {2}}
     assert result.observations["2"].box == (950, 220, 1110, 380)
-    assert result.suppressed == {"1": "2"} and len(detector.calls) == 3
+    assert result.suppressed == expected and len(detector.calls) == 3
 
 
 def test_review_validates_late_rows_even_after_duplicate():
